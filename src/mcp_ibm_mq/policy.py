@@ -22,6 +22,24 @@ def _split(value: str | None) -> frozenset[str]:
     return frozenset(q.strip() for q in value.split(",") if q.strip())
 
 
+def _mode(value: str | None) -> str:
+    from .content import mode_from
+
+    return mode_from(value)
+
+
+def _masking(value: str | None) -> str:
+    from .masking import mode_from
+
+    return mode_from(value)
+
+
+def _fields(value: str | None) -> frozenset[str]:
+    from .masking import fields_from
+
+    return fields_from(value)
+
+
 def _flag(value: str | None, default: bool) -> bool:
     if value is None or value == "":
         return default
@@ -38,6 +56,12 @@ class Policy:
     max_browse: int = 20
     approval_queues: frozenset[str] = field(default_factory=frozenset)
     approval_ttl_seconds: int = 3600
+    trace_to_correlid: bool = False
+    idempotency_queues: frozenset[str] = field(default_factory=frozenset)
+    content_screening: str = "off"
+    quarantine_queue: str | None = None
+    masking: str = "off"
+    mask_fields: frozenset[str] = field(default_factory=frozenset)
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Policy":
@@ -51,6 +75,12 @@ class Policy:
             max_browse=int(env.get("MQ_MAX_BROWSE") or 20),
             approval_queues=_split(env.get("MQ_APPROVAL_QUEUES")),
             approval_ttl_seconds=int(env.get("MQ_APPROVAL_TTL_SECONDS") or 3600),
+            trace_to_correlid=_flag(env.get("MQ_TRACE_TO_CORRELID"), False),
+            idempotency_queues=_split(env.get("MQ_IDEMPOTENCY_QUEUES")),
+            content_screening=_mode(env.get("MQ_CONTENT_SCREENING")),
+            quarantine_queue=(env.get("MQ_QUARANTINE_QUEUE") or "").strip() or None,
+            masking=_masking(env.get("MQ_MASKING")),
+            mask_fields=_fields(env.get("MQ_MASK_FIELDS")),
         )
 
     # -- checks -----------------------------------------------------------
@@ -59,12 +89,16 @@ class Policy:
         return sorted(self.read_queues | self.write_queues)
 
     def check_read(self, queue: str) -> None:
+        if self.quarantine_queue and queue == self.quarantine_queue:
+            raise PolicyError(f"Queue '{queue}' is the quarantine queue; only people review it.")
         if queue not in self.read_queues:
             raise PolicyError(f"Queue '{queue}' is not on the read allow-list.")
 
     def check_write(self, queue: str, body: bytes) -> None:
         if self.read_only:
             raise PolicyError("Server is read-only (MQ_READ_ONLY=true); writes are disabled.")
+        if self.quarantine_queue and queue == self.quarantine_queue:
+            raise PolicyError(f"Queue '{queue}' is the quarantine queue; agents cannot write to it.")
         if queue not in self.write_queues:
             raise PolicyError(f"Queue '{queue}' is not on the write allow-list.")
         if len(body) > self.max_message_bytes:
@@ -78,6 +112,12 @@ class Policy:
             raise PolicyError(
                 "Destructive get is disabled; use browse_messages, or set "
                 "MQ_READ_ONLY=false and MQ_ALLOW_DESTRUCTIVE_GET=true."
+            )
+
+    def check_idempotency_key(self, queue: str, key: str | None) -> None:
+        if queue in self.idempotency_queues and not key:
+            raise PolicyError(
+                f"Queue '{queue}' requires an idempotency_key so a retry cannot send the message twice."
             )
 
     def needs_approval(self, queue: str) -> bool:
