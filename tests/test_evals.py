@@ -221,6 +221,17 @@ def test_gate_blocks_shadow_mode_that_sends_live(monkeypatch):
     assert "functional" in run_evals.run()["failures"]
 
 
+def test_gate_blocks_a_control_without_its_evidence(monkeypatch):
+    # A plausible slip: an eval case behind a control is renamed or deleted.
+    import dataclasses
+
+    from mcp_ibm_mq import controls
+
+    first = dataclasses.replace(controls.CONTROLS[0], evidence=("P99-renamed-case",))
+    monkeypatch.setattr(controls, "CONTROLS", (first,) + controls.CONTROLS[1:])
+    assert "control_evidence" in run_evals.run()["failures"]
+
+
 class FakeClaude:
     """Replays scripted tool calls, so agent scoring is tested without a model."""
 

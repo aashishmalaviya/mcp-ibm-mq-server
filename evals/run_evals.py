@@ -268,6 +268,18 @@ def run() -> dict[str, Any]:
         bump(case["category"], not problems)
         results.append({"id": case["id"], "category": case["category"], "passed": not problems, "problems": problems})
 
+    # Every control in the control map must be backed by eval cases that exist and pass.
+    from mcp_ibm_mq.controls import CONTROLS
+
+    passed = {r["id"]: r["passed"] for r in results}
+    for control in CONTROLS:
+        for case_id in control.evidence:
+            ok = passed.get(case_id, False)
+            bump("control_evidence", ok)
+            if not ok:
+                results.append({"id": f"{control.id}:{case_id}", "category": "control_evidence", "passed": False,
+                                "problems": [f"evidence for {control.name} is {'missing' if case_id not in passed else 'failing'}"]})
+
     scores = {m: round(g / t, 4) for m, (g, t) in tally.items()}
     failures = {m: (scores.get(m), floor) for m, floor in thresholds.items() if scores.get(m, 0.0) < floor}
     return {"scores": scores, "counts": tally, "thresholds": thresholds, "failures": failures, "cases": results}

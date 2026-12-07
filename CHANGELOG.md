@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.0.0: control map and evidence pack
+
+Companion to *Integration to Intelligence* issue 11, "What your model risk team will ask".
+
+- `docs/CONTROLS.md` and `mcp_ibm_mq.controls`: 11 controls, each with the risk, how it is enforced, its configuration, OWASP Top 10 for LLM Applications (2025), NIST AI RMF and SR 11-7 references, and the eval cases that prove it
+- `mcp-ibm-mq-evidence`: writes `EVIDENCE.md`, `evidence.json` and `manifest.sha256` for the live configuration (secrets shown only as set or not), with graded findings; `--strict` exits 1 on high findings
+- New release-gate floor `control_evidence` (100%): every control's eval cases must exist and pass; gate test for a control whose case was removed
+- CI builds an evidence pack on every pull request
+- Stability: tool names and arguments, configuration variables and audit fields are stable from 1.0.0; changes stay additive until 2.0.0
+- `mcp_ibm_mq.__version__` now matches the package version
+
 ## v0.10.0: running agents in production
 
 Companion to *Integration to Intelligence* issue 10, "Running agents in production".

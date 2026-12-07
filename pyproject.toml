@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-ibm-mq-server"
-version = "0.10.0"
+version = "1.0.0"
 description = "Governed Model Context Protocol (MCP) server that lets AI agents read and send IBM MQ messages safely."
 readme = "README.md"
 license = { text = "MIT" }
@@ -23,6 +23,7 @@ mcp-ibm-mq-server = "mcp_ibm_mq.server:main"
 mcp-ibm-mq-approvals = "mcp_ibm_mq.approve_cli:main"
 mcp-ibm-mq-trace = "mcp_ibm_mq.trace_cli:main"
 mcp-ibm-mq-report = "mcp_ibm_mq.report:main"
+mcp-ibm-mq-evidence = "mcp_ibm_mq.evidence:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_ibm_mq"]

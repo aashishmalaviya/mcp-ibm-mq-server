@@ -8,7 +8,7 @@ A governed MCP server that lets AI agents work with IBM MQ without bypassing ent
 
 ## Layout
 
-- `src/mcp_ibm_mq/`: `server.py` (MCP wiring), `service.py` (tool logic), `policy.py` (deny-by-default rules), `audit.py` (JSON audit lines, payload digests only), `mq_client.py` (pymqi client and in-memory fake). Later releases add `approvals.py` and `approve_cli.py` (v0.3.0), `identity.py` and `auth.py` (v0.4.0), `tracing.py` and `trace_cli.py` (v0.5.0), `idempotency.py` (v0.6.0), `content.py` (v0.7.0), `limits.py` (v0.8.0), `masking.py` (v0.9.0), and `report.py` (v0.10.0).
+- `src/mcp_ibm_mq/`: `server.py` (MCP wiring), `service.py` (tool logic), `policy.py` (deny-by-default rules), `audit.py` (JSON audit lines, payload digests only), `mq_client.py` (pymqi client and in-memory fake). Later releases add `approvals.py` and `approve_cli.py` (v0.3.0), `identity.py` and `auth.py` (v0.4.0), `tracing.py` and `trace_cli.py` (v0.5.0), `idempotency.py` (v0.6.0), `content.py` (v0.7.0), `limits.py` (v0.8.0), `masking.py` (v0.9.0), `report.py` (v0.10.0), and `controls.py` and `evidence.py` (v1.0.0). `docs/CONTROLS.md` is generated from `controls.py`; keep them in step.
 - `evals/`: the release gate. `cases.yaml` (deterministic cases), `run_evals.py`, `agent_cases.yaml` and `run_agent_evals.py` (Claude drives the tools; needs `ANTHROPIC_API_KEY`), `thresholds.yaml` (score floors).
 - `tests/`: pytest, all against the in-memory client. `tests/test_evals.py` weakens the code on purpose and asserts the gate blocks it.
 
@@ -24,6 +24,7 @@ PYTHONPATH=src python evals/run_evals.py    # must end with "Gate: **open**"
 
 - Security behaviour changes need eval cases in `evals/cases.yaml`, and ideally a gate test in `tests/test_evals.py` showing a plausible bug is caught. Deterministic floors are 100%; do not lower them to make a change pass.
 - Deny by default. New tools need a policy check, an audit line on every outcome (ok and denied), and no message bodies in the audit log. Every audit line must carry `trace_id` and `span_id` (start with `_begin`, record with `_record`).
+- Every control in `controls.py` must point at eval cases that exist; a new control needs its evidence cases (the `control_evidence` floor enforces it).
 - Keep stdio defaults backward compatible; new controls are opt-in through environment variables documented in the README Configuration table.
 - Update `CHANGELOG.md` and the README with each release; bump `version` in `pyproject.toml`.
 - Use the REST API (`gh api`) for PRs and releases; GraphQL is not available in Claude sessions.
