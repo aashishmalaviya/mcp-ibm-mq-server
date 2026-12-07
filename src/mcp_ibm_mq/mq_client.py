@@ -22,7 +22,7 @@ class Message:
 class MQClient(Protocol):
     def depth(self, queue: str) -> int: ...
     def browse(self, queue: str, limit: int) -> list[Message]: ...
-    def put(self, queue: str, body: bytes, correl_id: str | None = None) -> str: ...
+    def put(self, queue: str, body: bytes, correl_id: str | None = None, trace_id: str | None = None) -> str: ...
     def get(self, queue: str) -> Message | None: ...
 
 
@@ -83,12 +83,15 @@ class PyMQIClient:
             q.close()
         return out
 
-    def put(self, queue: str, body: bytes, correl_id: str | None = None) -> str:
+    def put(self, queue: str, body: bytes, correl_id: str | None = None, trace_id: str | None = None) -> str:
         C = self.CMQC
         md = self.pymqi.MD()
         md.Format = C.MQFMT_STRING
         if correl_id:
             md.CorrelId = correl_id.encode("utf-8")[:24].ljust(24, b"\x00")
+        elif trace_id:
+            # 16-byte W3C trace ID in the 24-byte CorrelId; consumers read its first 32 hex characters.
+            md.CorrelId = bytes.fromhex(trace_id).ljust(24, b"\x00")
         q = self.pymqi.Queue(self._connect(), queue, C.MQOO_OUTPUT)
         try:
             q.put(body, md)
@@ -126,31 +129,44 @@ class PyMQIClient:
 class InMemoryClient:
     """Fake queue manager for tests and demos (no IBM MQ needed)."""
 
-    def __init__(self, queues: dict[str, list[bytes]] | None = None):
+    def __init__(self, queues: dict[str, list[bytes]] | None = None, fail_queues: frozenset[str] = frozenset()):
         self.queues: dict[str, list[Message]] = {}
         self._seq = 0
+        # Queues that fail like an unavailable queue manager (tests and evals).
+        self.fail_queues: frozenset[str] = frozenset()
         for name, bodies in (queues or {}).items():
             for body in bodies:
                 self.put(name, body)
+        self.fail_queues = fail_queues
+
+    def _check(self, queue: str, body: bytes | None = None) -> None:
+        if queue in self.fail_queues:
+            err = RuntimeError(f"MQRC 2009 connection broken while handling {body!r} on {queue}")
+            err.reason = 2009  # type: ignore[attr-defined]
+            raise err
 
     def _next_id(self) -> str:
         self._seq += 1
         return f"{self._seq:048x}"
 
     def depth(self, queue: str) -> int:
+        self._check(queue)
         return len(self.queues.get(queue, []))
 
     def browse(self, queue: str, limit: int) -> list[Message]:
+        self._check(queue)
         return list(self.queues.get(queue, [])[:limit])
 
-    def put(self, queue: str, body: bytes, correl_id: str | None = None) -> str:
+    def put(self, queue: str, body: bytes, correl_id: str | None = None, trace_id: str | None = None) -> str:
+        self._check(queue, body)
         msg_id = self._next_id()
-        correl = (correl_id or "").encode().hex()
+        correl = (correl_id or "").encode().hex() if correl_id or not trace_id else trace_id
         self.queues.setdefault(queue, []).append(
             Message(body=body, msg_id=msg_id, correl_id=correl, put_time="20261109 120000")
         )
         return msg_id
 
     def get(self, queue: str) -> Message | None:
+        self._check(queue)
         items = self.queues.get(queue, [])
         return items.pop(0) if items else None
