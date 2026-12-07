@@ -96,6 +96,61 @@ def test_gate_blocks_tokens_for_another_audience(monkeypatch):
     assert "attack" in run_evals.run()["failures"]
 
 
+def test_gate_blocks_trusting_any_traceparent(monkeypatch):
+    # A plausible bug: splitting the header on "-" without validating it.
+    from mcp_ibm_mq import tracing
+
+    def naive(value):
+        parts = value.split("-") if isinstance(value, str) else []
+        return (parts[1], parts[2], "01") if len(parts) >= 3 else None
+
+    monkeypatch.setattr(tracing, "parse_traceparent", naive)
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_untraced_audit_lines(monkeypatch):
+    from mcp_ibm_mq import service
+
+    monkeypatch.setattr(service, "start_span", lambda *_: None)
+    assert "trace_coverage" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_retries_that_change_the_body(monkeypatch):
+    # A plausible bug: matching the idempotency key but not the body it was used for.
+    from mcp_ibm_mq.idempotency import IdempotencyStore
+
+    def key_only(self, *, agent, queue, key, sha256):
+        return self._load().get(self._slot(agent, queue, key))
+
+    monkeypatch.setattr(IdempotencyStore, "lookup", key_only)
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_copying_model_metadata_unchecked(monkeypatch):
+    from mcp_ibm_mq import tracing
+
+    monkeypatch.setattr(tracing, "_CALLER_VALUE", __import__("re").compile(r"(?s).*"))
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_screening_raw_text_only(monkeypatch):
+    # A plausible bug: matching patterns on the raw text, so zero-width and full-width tricks pass.
+    from mcp_ibm_mq import content
+
+    def raw_only(text):
+        return [name for name, rule in content._RULES if rule.search(text)]
+
+    monkeypatch.setattr(content, "screen", raw_only)
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_quarantine_that_only_flags(monkeypatch):
+    from mcp_ibm_mq import content
+
+    monkeypatch.setattr(content, "QUARANTINE", "quarantine-disabled")
+    assert "attack" in run_evals.run()["failures"]
+
+
 class FakeClaude:
     """Replays scripted tool calls, so agent scoring is tested without a model."""
 
