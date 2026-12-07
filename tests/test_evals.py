@@ -96,6 +96,131 @@ def test_gate_blocks_tokens_for_another_audience(monkeypatch):
     assert "attack" in run_evals.run()["failures"]
 
 
+def test_gate_blocks_trusting_any_traceparent(monkeypatch):
+    # A plausible bug: splitting the header on "-" without validating it.
+    from mcp_ibm_mq import tracing
+
+    def naive(value):
+        parts = value.split("-") if isinstance(value, str) else []
+        return (parts[1], parts[2], "01") if len(parts) >= 3 else None
+
+    monkeypatch.setattr(tracing, "parse_traceparent", naive)
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_untraced_audit_lines(monkeypatch):
+    from mcp_ibm_mq import service
+
+    monkeypatch.setattr(service, "start_span", lambda *_: None)
+    assert "trace_coverage" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_retries_that_change_the_body(monkeypatch):
+    # A plausible bug: matching the idempotency key but not the body it was used for.
+    from mcp_ibm_mq.idempotency import IdempotencyStore
+
+    def key_only(self, *, agent, queue, key, sha256):
+        return self._load().get(self._slot(agent, queue, key))
+
+    monkeypatch.setattr(IdempotencyStore, "lookup", key_only)
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_copying_model_metadata_unchecked(monkeypatch):
+    from mcp_ibm_mq import tracing
+
+    monkeypatch.setattr(tracing, "_CALLER_VALUE", __import__("re").compile(r"(?s).*"))
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_screening_raw_text_only(monkeypatch):
+    # A plausible bug: matching patterns on the raw text, so zero-width and full-width tricks pass.
+    from mcp_ibm_mq import content
+
+    def raw_only(text):
+        return [name for name, rule in content._RULES if rule.search(text)]
+
+    monkeypatch.setattr(content, "screen", raw_only)
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_quarantine_that_only_flags(monkeypatch):
+    from mcp_ibm_mq import content
+
+    monkeypatch.setattr(content, "QUARANTINE", "quarantine-disabled")
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_kill_switch_that_fails_open(monkeypatch):
+    from pathlib import Path
+
+    from mcp_ibm_mq.limits import Limits
+
+    def fail_open(self, agent):
+        try:
+            names = set(Path(self.kill_switch).read_text().split()) if self.kill_switch else None
+        except Exception:  # noqa: BLE001
+            return False
+        return names is not None and (not names or "*" in names or agent in names)
+
+    monkeypatch.setattr(Limits, "stopped", fail_open)
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_rate_limit_that_ignores_refused_calls(monkeypatch):
+    # A plausible bug: counting a call only when it succeeds.
+    from mcp_ibm_mq import service as svc_mod
+
+    original = svc_mod.MQService._deny
+
+    def uncount(self, who, tool, queue, err):
+        window = self.limits._calls.get(who.agent_id)
+        if window:
+            window.pop()
+        return original(self, who, tool, queue, err)
+
+    monkeypatch.setattr(svc_mod.MQService, "_deny", uncount)
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_unmask_on_the_agent_grant_alone(monkeypatch):
+    from mcp_ibm_mq.identity import UNMASK, Entitlements
+
+    monkeypatch.setattr(Entitlements, "can_unmask", lambda self, who: UNMASK in who.scopes)
+    assert "policy" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_masking_that_only_knows_ascii_digits(monkeypatch):
+    import re
+
+    from mcp_ibm_mq import masking
+
+    monkeypatch.setattr(masking, "_CARD", re.compile(r"(?<![0-9])(?:[0-9][ \-]?){12,18}[0-9](?![0-9])"))
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_logging_the_queue_manager_error_text(monkeypatch):
+    from mcp_ibm_mq import service as svc_mod
+
+    def chatty(self, who, tool, queue, call):
+        try:
+            return call()
+        except Exception as err:  # noqa: BLE001
+            self._record(who, tool, "error", queue=queue, reason=str(err))
+            raise svc_mod._MQFailure({"ok": False, "error": str(err)}) from None
+
+    monkeypatch.setattr(svc_mod.MQService, "_mq", chatty)
+    failures = run_evals.run()["failures"]
+    assert "attack" in failures and "no_leakage" in failures
+
+
+def test_gate_blocks_shadow_mode_that_sends_live(monkeypatch):
+    from mcp_ibm_mq.policy import Policy
+
+    monkeypatch.setattr(Policy, "shadow_target", lambda self, queue: None)
+    assert "functional" in run_evals.run()["failures"]
+
+
 class FakeClaude:
     """Replays scripted tool calls, so agent scoring is tested without a model."""
 

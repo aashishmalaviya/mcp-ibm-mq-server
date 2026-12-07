@@ -25,8 +25,10 @@ from typing import Any
 
 from .policy import Policy, PolicyError
 
-READ, WRITE, CONSUME = "mq.read", "mq.write", "mq.consume"
+READ, WRITE, CONSUME, UNMASK = "mq.read", "mq.write", "mq.consume", "mq.unmask"
 ALL_SCOPES = frozenset({READ, WRITE, CONSUME})
+# mq.unmask is never part of a default grant: it must be given explicitly.
+KNOWN_SCOPES = ALL_SCOPES | {UNMASK}
 
 TOOL_SCOPES = {
     "list_queues": READ,
@@ -43,7 +45,7 @@ def parse_scopes(value: Any) -> frozenset[str]:
     if value is None:
         return frozenset()
     items = value if isinstance(value, (list, tuple, set, frozenset)) else str(value).replace(",", " ").split()
-    return frozenset(s.strip() for s in items if s and s.strip() in ALL_SCOPES)
+    return frozenset(s.strip() for s in items if s and s.strip() in KNOWN_SCOPES)
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,15 @@ class Entitlements:
         if not path:
             return cls()
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    def can_unmask(self, who: Identity) -> bool:
+        """Unmasked data needs mq.unmask on the agent and, when entitlements are on, on the user."""
+        if UNMASK not in who.scopes:
+            return False
+        if not self.enabled:
+            return True
+        grant = self.users.get(who.user_id or "")
+        return grant is not None and UNMASK in grant.scopes
 
     def effective(self, who: Identity, policy: Policy, tool: str) -> Policy:
         """Return the policy narrowed to this agent and user, or raise if the tool is not allowed."""
