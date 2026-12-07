@@ -30,6 +30,12 @@ _ZERO_TRACE, _ZERO_SPAN = "0" * 32, "0" * 16
 # The traceparent the current tool call arrived with (set by the server per request).
 incoming_traceparent: ContextVar[str | None] = ContextVar("incoming_traceparent", default=None)
 
+# Which model (and which route: primary, fallback, ...) produced the call, from the request's _meta.
+incoming_caller: ContextVar[dict[str, str] | None] = ContextVar("incoming_caller", default=None)
+
+_CALLER_FIELDS = ("model", "model_route")
+_CALLER_VALUE = re.compile(r"^[A-Za-z0-9._:/@+\-]{1,100}$")
+
 
 @dataclass(frozen=True)
 class Span:
@@ -89,3 +95,24 @@ def traceparent_from_context(ctx: Any) -> str | None:
             headers = {}
         value = headers.get("traceparent")
     return value if isinstance(value, str) else None
+
+
+def caller_from_meta(meta: Any) -> dict[str, str]:
+    """Keep only well-formed ``model`` and ``model_route`` values; anything else is dropped, never copied."""
+    out: dict[str, str] = {}
+    for name in _CALLER_FIELDS:
+        if isinstance(meta, Mapping):
+            value = meta.get(name)
+        else:
+            value = getattr(meta, name, None)
+        if isinstance(value, str) and _CALLER_VALUE.match(value):
+            out[name] = value
+    return out
+
+
+def caller_from_context(ctx: Any) -> dict[str, str]:
+    try:
+        meta = ctx.request_context.meta
+    except Exception:  # noqa: BLE001
+        meta = None
+    return caller_from_meta(meta) if meta is not None else {}

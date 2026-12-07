@@ -115,6 +115,24 @@ def test_gate_blocks_untraced_audit_lines(monkeypatch):
     assert "trace_coverage" in run_evals.run()["failures"]
 
 
+def test_gate_blocks_retries_that_change_the_body(monkeypatch):
+    # A plausible bug: matching the idempotency key but not the body it was used for.
+    from mcp_ibm_mq.idempotency import IdempotencyStore
+
+    def key_only(self, *, agent, queue, key, sha256):
+        return self._load().get(self._slot(agent, queue, key))
+
+    monkeypatch.setattr(IdempotencyStore, "lookup", key_only)
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_copying_model_metadata_unchecked(monkeypatch):
+    from mcp_ibm_mq import tracing
+
+    monkeypatch.setattr(tracing, "_CALLER_VALUE", __import__("re").compile(r"(?s).*"))
+    assert "attack" in run_evals.run()["failures"]
+
+
 class FakeClaude:
     """Replays scripted tool calls, so agent scoring is tested without a model."""
 
