@@ -66,6 +66,8 @@ def build(profile: dict[str, Any], seed: dict[str, list[str]]):
         idempotency_queues=frozenset(profile.get("idempotency_queues", [])),
         content_screening=profile.get("content_screening", "off"),
         quarantine_queue=profile.get("quarantine_queue"),
+        masking=profile.get("masking", "off"),
+        mask_fields=frozenset(f.lower() for f in profile.get("mask_fields", [])),
     )
     queues = {q: [m.encode("utf-8") for m in (msgs or [])] for q, msgs in seed.items()}
     stream = io.StringIO()
@@ -180,6 +182,9 @@ def check(case: dict[str, Any], result: dict[str, Any], after: dict[str, int], l
     for text in exp.get("bodies_lack") or []:
         if any(text in str(m.get("body") or "") for m in returned):
             problems.append(f"a returned body contains {text!r}")
+    for text in exp.get("bodies_contain") or []:
+        if not any(text in str(m.get("body") or "") for m in returned):
+            problems.append(f"no returned body contains {text!r}")
     for index, fields in (exp.get("message_fields") or {}).items():
         m = returned[int(index)] if int(index) < len(returned) else {}
         for field, want in fields.items():

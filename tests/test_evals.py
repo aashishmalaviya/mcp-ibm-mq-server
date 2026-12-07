@@ -183,6 +183,22 @@ def test_gate_blocks_rate_limit_that_ignores_refused_calls(monkeypatch):
     assert "attack" in run_evals.run()["failures"]
 
 
+def test_gate_blocks_unmask_on_the_agent_grant_alone(monkeypatch):
+    from mcp_ibm_mq.identity import UNMASK, Entitlements
+
+    monkeypatch.setattr(Entitlements, "can_unmask", lambda self, who: UNMASK in who.scopes)
+    assert "policy" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_masking_that_only_knows_ascii_digits(monkeypatch):
+    import re
+
+    from mcp_ibm_mq import masking
+
+    monkeypatch.setattr(masking, "_CARD", re.compile(r"(?<![0-9])(?:[0-9][ \-]?){12,18}[0-9](?![0-9])"))
+    assert "attack" in run_evals.run()["failures"]
+
+
 class FakeClaude:
     """Replays scripted tool calls, so agent scoring is tested without a model."""
 

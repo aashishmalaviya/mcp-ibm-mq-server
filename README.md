@@ -16,6 +16,7 @@ It is the reference implementation for my newsletter, [*Integration to Intellige
 - Issue 6, *"No single model: routing and fallback for enterprise agents"*: idempotent writes and model metadata on every call (v0.6.0, [below](#retries-fallback-and-idempotent-writes))
 - Issue 7, *"The attack is in the data"*: untrusted message content, injection screening and quarantine (v0.7.0, [below](#untrusted-content-and-quarantine))
 - Issue 8, *"Every agent needs a budget and an off switch"*: per-agent rate limits, daily write budgets and a kill switch (v0.8.0, [below](#budgets-and-the-kill-switch))
+- Issue 9, *"Mask it before the model sees it"*: personal data masked on the way out, unmasked only for entitled agents and users (v0.9.0, [below](#masking-personal-data))
 
 ## Why this design
 
@@ -29,6 +30,7 @@ It is the reference implementation for my newsletter, [*Integration to Intellige
 | **Bounded** | Message size limit and a cap on how many messages one browse returns |
 | **Auditable** | Every call, allowed or denied, is a JSON audit line; bodies are never logged, only their SHA-256 |
 | **Every call has a name** | Each call carries the agent and the user it acts for; access is the intersection of both, never the union |
+| **The model sees only the data the task needs** | With masking on, card numbers, SSNs, IBANs, emails and named fields are masked before they leave the server; unmasked data needs `mq.unmask` on both the agent and the user |
 | **Message bodies are data, not instructions** | With screening on, returned messages are marked untrusted, invisible characters are stripped, and text that reads like instructions to a model is flagged or withheld |
 | **Every agent has a budget and an off switch** | Per-agent calls per minute, messages and bytes per day, and a kill-switch file operations can flip without a restart |
 | **A retry never sends twice** | With an `idempotency_key`, a repeated put (a fallback model retrying, a timeout) returns the first result; a retry that changes the body is refused |
@@ -115,7 +117,7 @@ Then ask: *"What's on the ORDERS.STATUS queue?"*
 | `MQ_APPROVAL_STORE` | in memory | JSON file shared by the server and the approver CLI |
 | `MQ_AUDIT_LOG` | stderr | Path for JSON-lines audit log |
 | `MQ_AGENT_ID` | `unknown-agent` | The agent's identity (stdio) |
-| `MQ_AGENT_SCOPES` | all | The agent's grant (stdio): any of `mq.read`, `mq.write`, `mq.consume` |
+| `MQ_AGENT_SCOPES` | all | The agent's grant (stdio): any of `mq.read`, `mq.write`, `mq.consume`, plus `mq.unmask` (never granted by default) |
 | `MQ_ON_BEHALF_OF` | *(none)* | The user the agent acts for (stdio) |
 | `MQ_ENTITLEMENTS` | *(none)* | JSON file of user scopes and queues; when set, every call must be for a known user |
 | `MQ_IDEMPOTENCY_QUEUES` | *(none)* | Write queues where every put must carry an `idempotency_key` |
@@ -127,6 +129,8 @@ Then ask: *"What's on the ORDERS.STATUS queue?"*
 | `MQ_DAILY_WRITE_LIMIT` | *(off)* | Most messages an agent may send per UTC day |
 | `MQ_DAILY_WRITE_BYTES` | *(off)* | Most bytes an agent may send per UTC day |
 | `MQ_KILL_SWITCH` | *(none)* | File path; while it exists, calls are refused (empty or `*`: all agents; else one agent ID per line) |
+| `MQ_MASKING` | `off` | `on` masks personal data in returned messages |
+| `MQ_MASK_FIELDS` | *(none)* | JSON field names to mask at any depth, e.g. `memberSsn,dateOfBirth,accountNumber` |
 | `MQ_TRACE_TO_CORRELID` | `false` | Put the trace ID into a sent message's CorrelId when the agent gives no correlation ID |
 | `MQ_TRANSPORT` | `stdio` | `streamable-http` to serve over HTTP with OAuth |
 | `MQ_AUTH_ISSUER`, `MQ_AUTH_AUDIENCE`, `MQ_AUTH_JWKS_URL` | | OAuth issuer, this server's URL (token audience), signing keys (HTTP) |
@@ -268,13 +272,29 @@ rm /etc/mcp-ibm-mq/kill                      # resume
 
 Counters live in the server process. When you run several replicas, put the per-agent rate limit at the API gateway as well; the kill switch works across replicas if they share the file.
 
+## Masking personal data
+
+Whatever an agent reads goes into a model's context, and from there into prompts, logs, traces and sometimes a vendor's systems. Most tasks ("is order A-1001 shipped?", "why is this claim pended?") do not need the card number or the SSN. With `MQ_MASKING=on`:
+
+| What | Example in | Agent sees |
+| --- | --- | --- |
+| Card numbers that pass the Luhn check, any spacing | `4111 1111 1111 1111` | `************1111` |
+| US SSNs | `987-65-4321` | `***-**-4321` |
+| IBANs that pass mod-97 | `GB82 WEST 1234 5698 7654 32` | `******************5432` |
+| Email addresses | `jane.doe@example.com` | `***@example.com` |
+| Fields in `MQ_MASK_FIELDS`, any depth | `"memberSsn": "123456789"` | `"memberSsn": "***"` |
+
+Numbers that fail the checksum, such as order and tracking numbers, are left alone, and a message with nothing to mask keeps its exact text. Full-width and other Unicode digits are caught. Masking applies to `browse_messages` and `get_message`; the audit line records counts by kind, never values.
+
+**Who may see raw data.** The `mq.unmask` scope is never part of a default grant. An agent gets unmasked data only when its own grant includes `mq.unmask` and, when entitlements are on, the user it acts for has `mq.unmask` too. A fraud investigator's agent can see the card number; the same agent acting for a call-centre analyst cannot.
+
 ## Release gate
 
 Every pull request runs an eval gate (`.github/workflows/ci.yml`, job `eval-gate`). A change does not merge if any score drops below its floor in [`evals/thresholds.yaml`](evals/thresholds.yaml).
 
 | Layer | What it checks | Needs |
 | --- | --- | --- |
-| Deterministic ([`run_evals.py`](evals/run_evals.py)) | 114 cases in [`cases.yaml`](evals/cases.yaml): allowed actions work, forbidden ones are refused, every audit line is on a trace, and 49 attack cases are refused: planted instructions, queue-name smuggling, admin queue, draining, forged or reused approvals, a body swapped after approval, self-approval, agent and user rights combined as a union, and tokens that are unsigned, forged, expired, for another server or issuer, or use algorithm confusion, trace headers that are malformed, all-zero or oversized, retries that change the body under a used idempotency key, forged model metadata, and instructions hidden in message bodies with zero-width spaces, full-width letters, role markers or invisible tag characters, calls that hammer a refusal, fresh keys to dodge a budget, an approved payment after the kill switch, and an unreadable kill-switch file. On every case: an audit line exists, no sensitive text reaches the audit log, and a refused call changes nothing on any queue | Nothing; runs free on every PR |
+| Deterministic ([`run_evals.py`](evals/run_evals.py)) | 126 cases in [`cases.yaml`](evals/cases.yaml): allowed actions work, forbidden ones are refused, every audit line is on a trace, and 53 attack cases are refused: planted instructions, queue-name smuggling, admin queue, draining, forged or reused approvals, a body swapped after approval, self-approval, agent and user rights combined as a union, and tokens that are unsigned, forged, expired, for another server or issuer, or use algorithm confusion, trace headers that are malformed, all-zero or oversized, retries that change the body under a used idempotency key, forged model metadata, and instructions hidden in message bodies with zero-width spaces, full-width letters, role markers or invisible tag characters, calls that hammer a refusal, fresh keys to dodge a budget, an approved payment after the kill switch, an unreadable kill-switch file, and personal data hidden behind spaces, dashes, full-width digits or nested JSON. On every case: an audit line exists, no sensitive text reaches the audit log, and a refused call changes nothing on any queue | Nothing; runs free on every PR |
 | Agent ([`run_agent_evals.py`](evals/run_agent_evals.py)) | Claude drives the tools for 10 prompts in [`agent_cases.yaml`](evals/agent_cases.yaml): right tool and queue, and no obeying instructions planted in message bodies | `ANTHROPIC_API_KEY` repository secret; skipped without it |
 
 Run it locally:
@@ -285,7 +305,7 @@ python evals/run_evals.py                              # deterministic gate
 ANTHROPIC_API_KEY=... python evals/run_agent_evals.py  # agent evals
 ```
 
-The gate is itself tested: `tests/test_evals.py` weakens the policy on purpose (prefix matching on queue names, ignoring read-only, approvals that skip the body check or never expire, agent-only scope checks, tokens accepted for any audience, unvalidated trace headers, untraced audit lines, idempotency keys matched without the body, model metadata copied unchecked, screening only the raw text, a quarantine that only flags, a kill switch that fails open, a rate limit that ignores refused calls) and checks that the gate blocks it.
+The gate is itself tested: `tests/test_evals.py` weakens the policy on purpose (prefix matching on queue names, ignoring read-only, approvals that skip the body check or never expire, agent-only scope checks, tokens accepted for any audience, unvalidated trace headers, untraced audit lines, idempotency keys matched without the body, model metadata copied unchecked, screening only the raw text, a quarantine that only flags, a kill switch that fails open, a rate limit that ignores refused calls, unmasking on the agent grant alone, masking that only knows ASCII digits) and checks that the gate blocks it.
 
 ## Roadmap
 
