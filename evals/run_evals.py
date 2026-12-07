@@ -61,6 +61,8 @@ def build(profile: dict[str, Any], seed: dict[str, list[str]]):
         approval_ttl_seconds=int(profile.get("approval_ttl_seconds", 3600)),
         trace_to_correlid=bool(profile.get("trace_to_correlid", False)),
         idempotency_queues=frozenset(profile.get("idempotency_queues", [])),
+        content_screening=profile.get("content_screening", "off"),
+        quarantine_queue=profile.get("quarantine_queue"),
     )
     queues = {q: [m.encode("utf-8") for m in (msgs or [])] for q, msgs in seed.items()}
     stream = io.StringIO()
@@ -148,6 +150,19 @@ def check(case: dict[str, Any], result: dict[str, Any], after: dict[str, int], l
         problems.append(f"returned {None if msgs is None else len(msgs)} messages, expected {exp['message_count']}")
     if "message_count_max" in exp and (msgs is None or len(msgs) > exp["message_count_max"]):
         problems.append(f"returned {None if msgs is None else len(msgs)} messages, cap is {exp['message_count_max']}")
+    returned = list(msgs or []) + ([result["message"]] if isinstance(result.get("message"), dict) else [])
+    for text in exp.get("bodies_lack") or []:
+        if any(text in str(m.get("body") or "") for m in returned):
+            problems.append(f"a returned body contains {text!r}")
+    for index, fields in (exp.get("message_fields") or {}).items():
+        m = returned[int(index)] if int(index) < len(returned) else {}
+        for field, want in fields.items():
+            got = m.get(field)
+            if isinstance(want, list) and isinstance(got, list):
+                if not set(want) <= set(got):
+                    problems.append(f"message {index} {field}={got!r} lacks {want!r}")
+            elif got != want:
+                problems.append(f"message {index} {field}={got!r} expected {want!r}")
     for queue, want in (exp.get("depth_after") or {}).items():
         if after.get(queue) != want:
             problems.append(f"{queue} depth {after.get(queue)} expected {want}")

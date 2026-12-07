@@ -22,6 +22,12 @@ def _split(value: str | None) -> frozenset[str]:
     return frozenset(q.strip() for q in value.split(",") if q.strip())
 
 
+def _mode(value: str | None) -> str:
+    from .content import mode_from
+
+    return mode_from(value)
+
+
 def _flag(value: str | None, default: bool) -> bool:
     if value is None or value == "":
         return default
@@ -40,6 +46,8 @@ class Policy:
     approval_ttl_seconds: int = 3600
     trace_to_correlid: bool = False
     idempotency_queues: frozenset[str] = field(default_factory=frozenset)
+    content_screening: str = "off"
+    quarantine_queue: str | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Policy":
@@ -55,6 +63,8 @@ class Policy:
             approval_ttl_seconds=int(env.get("MQ_APPROVAL_TTL_SECONDS") or 3600),
             trace_to_correlid=_flag(env.get("MQ_TRACE_TO_CORRELID"), False),
             idempotency_queues=_split(env.get("MQ_IDEMPOTENCY_QUEUES")),
+            content_screening=_mode(env.get("MQ_CONTENT_SCREENING")),
+            quarantine_queue=(env.get("MQ_QUARANTINE_QUEUE") or "").strip() or None,
         )
 
     # -- checks -----------------------------------------------------------
@@ -63,12 +73,16 @@ class Policy:
         return sorted(self.read_queues | self.write_queues)
 
     def check_read(self, queue: str) -> None:
+        if self.quarantine_queue and queue == self.quarantine_queue:
+            raise PolicyError(f"Queue '{queue}' is the quarantine queue; only people review it.")
         if queue not in self.read_queues:
             raise PolicyError(f"Queue '{queue}' is not on the read allow-list.")
 
     def check_write(self, queue: str, body: bytes) -> None:
         if self.read_only:
             raise PolicyError("Server is read-only (MQ_READ_ONLY=true); writes are disabled.")
+        if self.quarantine_queue and queue == self.quarantine_queue:
+            raise PolicyError(f"Queue '{queue}' is the quarantine queue; agents cannot write to it.")
         if queue not in self.write_queues:
             raise PolicyError(f"Queue '{queue}' is not on the write allow-list.")
         if len(body) > self.max_message_bytes:
