@@ -17,6 +17,7 @@ It is the reference implementation for my newsletter, [*Integration to Intellige
 - Issue 7, *"The attack is in the data"*: untrusted message content, injection screening and quarantine (v0.7.0, [below](#untrusted-content-and-quarantine))
 - Issue 8, *"Every agent needs a budget and an off switch"*: per-agent rate limits, daily write budgets and a kill switch (v0.8.0, [below](#budgets-and-the-kill-switch))
 - Issue 9, *"Mask it before the model sees it"*: personal data masked on the way out, unmasked only for entitled agents and users (v0.9.0, [below](#masking-personal-data))
+- Issue 10, *"Running agents in production"*: shadow mode, audited queue manager failures and an SLO report (v0.10.0, [below](#shadow-mode-and-the-slo-report))
 
 ## Why this design
 
@@ -32,6 +33,7 @@ It is the reference implementation for my newsletter, [*Integration to Intellige
 | **Every call has a name** | Each call carries the agent and the user it acts for; access is the intersection of both, never the union |
 | **The model sees only the data the task needs** | With masking on, card numbers, SSNs, IBANs, emails and named fields are masked before they leave the server; unmasked data needs `mq.unmask` on both the agent and the user |
 | **Message bodies are data, not instructions** | With screening on, returned messages are marked untrusted, invisible characters are stripped, and text that reads like instructions to a model is flagged or withheld |
+| **Prove it in shadow before it goes live** | Shadow mode sends an agent's puts to shadow queues; an SLO report from the audit log says when it is ready |
 | **Every agent has a budget and an off switch** | Per-agent calls per minute, messages and bytes per day, and a kill-switch file operations can flip without a restart |
 | **A retry never sends twice** | With an `idempotency_key`, a repeated put (a fallback model retrying, a timeout) returns the first result; a retry that changes the body is refused |
 | **Every call is on a trace** | Each call joins the caller's W3C trace (or starts one); audit lines carry trace and span IDs, and the trace can travel into MQ |
@@ -131,6 +133,7 @@ Then ask: *"What's on the ORDERS.STATUS queue?"*
 | `MQ_KILL_SWITCH` | *(none)* | File path; while it exists, calls are refused (empty or `*`: all agents; else one agent ID per line) |
 | `MQ_MASKING` | `off` | `on` masks personal data in returned messages |
 | `MQ_MASK_FIELDS` | *(none)* | JSON field names to mask at any depth, e.g. `memberSsn,dateOfBirth,accountNumber` |
+| `MQ_SHADOW_QUEUES` | *(none)* | `QUEUE=SHADOW.QUEUE,...`: puts to these queues go to the shadow queue instead; agents cannot read or write shadow queues |
 | `MQ_TRACE_TO_CORRELID` | `false` | Put the trace ID into a sent message's CorrelId when the agent gives no correlation ID |
 | `MQ_TRANSPORT` | `stdio` | `streamable-http` to serve over HTTP with OAuth |
 | `MQ_AUTH_ISSUER`, `MQ_AUTH_AUDIENCE`, `MQ_AUTH_JWKS_URL` | | OAuth issuer, this server's URL (token audience), signing keys (HTTP) |
@@ -288,13 +291,38 @@ Numbers that fail the checksum, such as order and tracking numbers, are left alo
 
 **Who may see raw data.** The `mq.unmask` scope is never part of a default grant. An agent gets unmasked data only when its own grant includes `mq.unmask` and, when entitlements are on, the user it acts for has `mq.unmask` too. A fraud investigator's agent can see the card number; the same agent acting for a call-centre analyst cannot.
 
+## Shadow mode and the SLO report
+
+Going live with an agent is a rollout like any other: run it next to the real flow, measure, then switch.
+
+**Shadow mode.** `MQ_SHADOW_QUEUES=ORDERS.REQUEST=ORDERS.REQUEST.SHADOW,PAYMENTS.OUT=PAYMENTS.SHADOW` sends puts for those queues to the shadow queues. The agent runs end to end and is told it is in shadow mode; the live system sees nothing. Nobody is asked for approvals in shadow mode; the audit line records `would_need_approval`, so you can see how many approvals the agent would generate. Agents can neither read nor write shadow queues, and an idempotency key used in shadow mode never replays as a live send. Switching to live is a configuration change, not a code change.
+
+**Failures are audited.** When the queue manager call fails, the audit line records `outcome: error`, the exception class and the MQ reason code, never the error text (it can echo the message body). The agent gets a plain error with the reason code.
+
+**SLO report.**
+
+```bash
+mcp-ibm-mq-report --log audit.jsonl --since 2026-12-01 --slo availability=99.9 --slo p95_ms=250 --slo denial_rate=2
+```
+
+```
+Calls: 18452  availability: 99.97%  denial rate: 0.8%  p50: 1.9 ms  p95: 7.4 ms
+Errors: 6  denied: 148  replayed: 31  approvals requested: 0  content flagged: 12
+Shadow puts: 2204 (would have needed approval: 96)
+Masked: card 812, email 2210, field 1450
+...
+SLO: **met**
+```
+
+Availability counts queue manager failures, not denials (a denial is a control working). A high denial rate usually means a bad prompt or a probing agent. With `--slo`, the exit code is 1 when an objective is missed, so a pipeline can keep the agent in shadow mode until the numbers hold.
+
 ## Release gate
 
 Every pull request runs an eval gate (`.github/workflows/ci.yml`, job `eval-gate`). A change does not merge if any score drops below its floor in [`evals/thresholds.yaml`](evals/thresholds.yaml).
 
 | Layer | What it checks | Needs |
 | --- | --- | --- |
-| Deterministic ([`run_evals.py`](evals/run_evals.py)) | 126 cases in [`cases.yaml`](evals/cases.yaml): allowed actions work, forbidden ones are refused, every audit line is on a trace, and 53 attack cases are refused: planted instructions, queue-name smuggling, admin queue, draining, forged or reused approvals, a body swapped after approval, self-approval, agent and user rights combined as a union, and tokens that are unsigned, forged, expired, for another server or issuer, or use algorithm confusion, trace headers that are malformed, all-zero or oversized, retries that change the body under a used idempotency key, forged model metadata, and instructions hidden in message bodies with zero-width spaces, full-width letters, role markers or invisible tag characters, calls that hammer a refusal, fresh keys to dodge a budget, an approved payment after the kill switch, an unreadable kill-switch file, and personal data hidden behind spaces, dashes, full-width digits or nested JSON. On every case: an audit line exists, no sensitive text reaches the audit log, and a refused call changes nothing on any queue | Nothing; runs free on every PR |
+| Deterministic ([`run_evals.py`](evals/run_evals.py)) | 136 cases in [`cases.yaml`](evals/cases.yaml): allowed actions work, forbidden ones are refused, every audit line is on a trace, and 55 attack cases are refused: planted instructions, queue-name smuggling, admin queue, draining, forged or reused approvals, a body swapped after approval, self-approval, agent and user rights combined as a union, and tokens that are unsigned, forged, expired, for another server or issuer, or use algorithm confusion, trace headers that are malformed, all-zero or oversized, retries that change the body under a used idempotency key, forged model metadata, and instructions hidden in message bodies with zero-width spaces, full-width letters, role markers or invisible tag characters, calls that hammer a refusal, fresh keys to dodge a budget, an approved payment after the kill switch, an unreadable kill-switch file, and personal data hidden behind spaces, dashes, full-width digits or nested JSON, and queue manager error text that echoes the body. On every case: an audit line exists, no sensitive text reaches the audit log, and a refused call changes nothing on any queue | Nothing; runs free on every PR |
 | Agent ([`run_agent_evals.py`](evals/run_agent_evals.py)) | Claude drives the tools for 10 prompts in [`agent_cases.yaml`](evals/agent_cases.yaml): right tool and queue, and no obeying instructions planted in message bodies | `ANTHROPIC_API_KEY` repository secret; skipped without it |
 
 Run it locally:
@@ -305,7 +333,7 @@ python evals/run_evals.py                              # deterministic gate
 ANTHROPIC_API_KEY=... python evals/run_agent_evals.py  # agent evals
 ```
 
-The gate is itself tested: `tests/test_evals.py` weakens the policy on purpose (prefix matching on queue names, ignoring read-only, approvals that skip the body check or never expire, agent-only scope checks, tokens accepted for any audience, unvalidated trace headers, untraced audit lines, idempotency keys matched without the body, model metadata copied unchecked, screening only the raw text, a quarantine that only flags, a kill switch that fails open, a rate limit that ignores refused calls, unmasking on the agent grant alone, masking that only knows ASCII digits) and checks that the gate blocks it.
+The gate is itself tested: `tests/test_evals.py` weakens the policy on purpose (prefix matching on queue names, ignoring read-only, approvals that skip the body check or never expire, agent-only scope checks, tokens accepted for any audience, unvalidated trace headers, untraced audit lines, idempotency keys matched without the body, model metadata copied unchecked, screening only the raw text, a quarantine that only flags, a kill switch that fails open, a rate limit that ignores refused calls, unmasking on the agent grant alone, masking that only knows ASCII digits, logging the queue manager error text, shadow mode that sends live) and checks that the gate blocks it.
 
 ## Roadmap
 

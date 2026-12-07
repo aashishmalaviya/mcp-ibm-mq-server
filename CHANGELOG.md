@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.10.0: running agents in production
+
+Companion to *Integration to Intelligence* issue 10, "Running agents in production".
+
+- `MQ_SHADOW_QUEUES`: puts for chosen queues go to shadow queues; the agent is told, the live system sees nothing; `would_need_approval` is recorded instead of asking a person; agents cannot read or write shadow queues; shadow idempotency keys never replay as live sends
+- Queue manager failures are audited (`outcome: error`, exception class, MQ reason code), never with the error text; the agent gets a plain error
+- `mcp-ibm-mq-report`: availability, denial rate, p50/p95 latency per tool, shadow puts, replays, flags and masking counts per agent from the audit log; `--slo` exits 1 when an objective is missed
+- Fixed: a consumed message that was both masked and quarantined lost its masking counts on the audit line
+- 10 new eval cases (136 in total), including error text that echoes the body; gate tests for logging error text and shadow mode that sends live
+- Defaults unchanged from v0.9.0
+
 ## v0.9.0: mask personal data before the model sees it
 
 Companion to *Integration to Intelligence* issue 9, "Mask it before the model sees it".

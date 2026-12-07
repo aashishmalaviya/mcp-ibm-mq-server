@@ -73,6 +73,22 @@ def _mask_summary(rendered: list[dict[str, Any]]) -> dict[str, int]:
     return total
 
 
+class _MQFailure(Exception):
+    def __init__(self, response: dict[str, Any]):
+        self.response = response
+
+
+def _tool(method: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """Turn a queue manager failure (already audited) into a plain error result."""
+    def wrapper(self: "MQService", *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return method(self, *args, **kwargs)
+        except _MQFailure as failure:
+            return failure.response
+    wrapper.__name__, wrapper.__doc__ = method.__name__, method.__doc__
+    return wrapper
+
+
 class _Denied(Exception):
     def __init__(self, response: dict[str, Any]):
         self.response = response
@@ -132,6 +148,18 @@ class MQService:
         except PolicyError as err:
             raise _Denied(self._deny(who, tool, queue, err)) from None
 
+    def _mq(self, who: Identity, tool: str, queue: str | None, call: Callable[[], Any]) -> Any:
+        """Call the queue manager; on failure, audit the error class and reason code (never its text)."""
+        try:
+            return call()
+        except Exception as err:  # noqa: BLE001
+            reason = getattr(err, "reason", None)
+            self._record(who, tool, "error", queue=queue, error_type=type(err).__name__,
+                         reason_code=reason if isinstance(reason, int) else None)
+            raise _MQFailure({"ok": False, "error": "The queue manager call failed; it has been logged.",
+                              "reason_code": reason if isinstance(reason, int) else None,
+                              "trace_id": self.current_trace_id()}) from None
+
     def _mask_for(self, who: Identity, policy: Policy) -> frozenset[str] | None:
         if policy.masking != masking.ON or self.entitlements.can_unmask(who):
             return None
@@ -159,6 +187,7 @@ class MQService:
             "usage": self.limits.usage(who.agent_id),
         }
 
+    @_tool
     def queue_depth(self, queue: str) -> dict[str, Any]:
         try:
             who, policy = self._begin("queue_depth", queue)
@@ -167,10 +196,11 @@ class MQService:
             return d.response
         except PolicyError as err:
             return self._deny(who, "queue_depth", queue, err)
-        depth = self.client.depth(queue)
+        depth = self._mq(who, "queue_depth", queue, lambda: self.client.depth(queue))
         self._record(who, "queue_depth", "ok", queue=queue, depth=depth)
         return {"ok": True, "queue": queue, "depth": depth}
 
+    @_tool
     def browse_messages(self, queue: str, max_messages: int = 5) -> dict[str, Any]:
         try:
             who, policy = self._begin("browse_messages", queue)
@@ -180,7 +210,7 @@ class MQService:
         except PolicyError as err:
             return self._deny(who, "browse_messages", queue, err)
         limit = policy.clamp_browse(max_messages)
-        msgs = self.client.browse(queue, limit)
+        msgs = self._mq(who, "browse_messages", queue, lambda: self.client.browse(queue, limit))
         mask_fields = self._mask_for(who, policy)
         rendered = [_render(m, screening=policy.content_screening, mask_fields=mask_fields) for m in msgs]
         masked = {"masked": _mask_summary(rendered)} if mask_fields is not None else {}
@@ -194,6 +224,7 @@ class MQService:
         return {"ok": True, "queue": queue, "messages": rendered, "notice": UNTRUSTED_NOTICE,
                 "flagged": summary["flagged"], "quarantined": summary["quarantined"]}
 
+    @_tool
     def put_message(
         self, queue: str, body: str, correl_id: str | None = None, approval_id: str | None = None,
         idempotency_key: str | None = None,
@@ -208,9 +239,11 @@ class MQService:
         except PolicyError as err:
             return self._deny(who, "put_message", queue, err)
         digest = self.audit.digest(data)
+        shadow = policy.shadow_target(queue)
+        slot = shadow or queue  # a key used in shadow mode never replays as a live send
         if idempotency_key is not None:
             try:
-                earlier = self.idempotency.lookup(agent=who.agent_id, queue=queue,
+                earlier = self.idempotency.lookup(agent=who.agent_id, queue=slot,
                                                   key=idempotency_key, sha256=digest)
             except IdempotencyError as err:
                 return self._deny(who, "put_message", queue, err)
@@ -225,6 +258,9 @@ class MQService:
             self.limits.check_write(who.agent_id, len(data))
         except LimitError as err:
             return self._deny(who, "put_message", queue, err)
+        if shadow:
+            return self._shadow_put(who, policy, queue, shadow, data, digest, correl_id, approval_id,
+                                    idempotency_key)
         approval = None
         if policy.needs_approval(queue):
             if not approval_id:
@@ -257,16 +293,39 @@ class MQService:
                 f"Queue '{queue}' does not use approvals; omit approval_id."))
         trace_id = self.current_trace_id()
         to_correl = policy.trace_to_correlid and not correl_id
-        msg_id = self.client.put(queue, data, correl_id, trace_id if to_correl else None)
+        msg_id = self._mq(who, "put_message", queue,
+                          lambda: self.client.put(queue, data, correl_id, trace_id if to_correl else None))
         self.limits.count_write(who.agent_id, len(data))
         extra = {"approval_id": approval["id"], "approved_by": approval["decided_by"]} if approval else {}
         if idempotency_key is not None:
-            self.idempotency.remember(agent=who.agent_id, queue=queue, key=idempotency_key,
+            self.idempotency.remember(agent=who.agent_id, queue=slot, key=idempotency_key,
                                       sha256=digest, msg_id=msg_id, trace_id=trace_id)
             extra["idempotency_key"] = idempotency_key
         self._record(who, "put_message", "ok", queue=queue, bytes=len(data), sha256=digest,
                      msg_id=msg_id, correl_from_trace=to_correl, **extra)
         return {"ok": True, "queue": queue, "msg_id": msg_id, "bytes": len(data), "trace_id": trace_id, **extra}
+
+    def _shadow_put(self, who: Identity, policy: Policy, queue: str, shadow: str, data: bytes, digest: str,
+                    correl_id: str | None, approval_id: str | None, idempotency_key: str | None) -> dict[str, Any]:
+        """Shadow mode: the put goes to the shadow queue, so the agent runs end to end with no live effect."""
+        if approval_id:
+            return self._deny(who, "put_message", queue, PolicyError(
+                f"Queue '{queue}' is in shadow mode; approvals are not used, omit approval_id."))
+        trace_id = self.current_trace_id()
+        to_correl = policy.trace_to_correlid and not correl_id
+        msg_id = self._mq(who, "put_message", queue,
+                          lambda: self.client.put(shadow, data, correl_id, trace_id if to_correl else None))
+        self.limits.count_write(who.agent_id, len(data))
+        extra: dict[str, Any] = {"would_need_approval": policy.needs_approval(queue)}
+        if idempotency_key is not None:
+            self.idempotency.remember(agent=who.agent_id, queue=shadow, key=idempotency_key,
+                                      sha256=digest, msg_id=msg_id, trace_id=trace_id)
+            extra["idempotency_key"] = idempotency_key
+        self._record(who, "put_message", "shadowed", queue=queue, delivered_to=shadow, bytes=len(data),
+                     sha256=digest, msg_id=msg_id, **extra)
+        return {"ok": True, "queue": queue, "shadow": True, "delivered_to": shadow, "msg_id": msg_id,
+                "bytes": len(data), "trace_id": trace_id, **extra,
+                "message": "Shadow mode: the message went to a shadow queue for review, not to the live system."}
 
     def approval_status(self, approval_id: str) -> dict[str, Any]:
         try:
@@ -281,6 +340,7 @@ class MQService:
         fields = ("id", "queue", "status", "expires_at", "decided_by", "reason")
         return {"ok": True, **{k: req.get(k) for k in fields}}
 
+    @_tool
     def get_message(self, queue: str) -> dict[str, Any]:
         try:
             who, policy = self._begin("get_message", queue)
@@ -289,7 +349,7 @@ class MQService:
             return d.response
         except PolicyError as err:
             return self._deny(who, "get_message", queue, err)
-        msg = self.client.get(queue)
+        msg = self._mq(who, "get_message", queue, lambda: self.client.get(queue))
         if msg is None:
             self._record(who, "get_message", "empty", queue=queue)
             return {"ok": True, "queue": queue, "message": None}
@@ -301,8 +361,8 @@ class MQService:
         elif policy.masking == masking.ON:
             extra["unmasked"] = True
         if rendered.get("quarantined") and policy.quarantine_queue:
-            moved = self.client.put(policy.quarantine_queue, msg.body)
-            extra = {"moved_to": policy.quarantine_queue, "quarantine_msg_id": moved}
+            moved = self._mq(who, "get_message", queue, lambda: self.client.put(policy.quarantine_queue, msg.body))
+            extra.update(moved_to=policy.quarantine_queue, quarantine_msg_id=moved)
         if policy.content_screening != content.OFF:
             extra.update(content_flags=rendered.get("content_flags", []),
                          quarantined=bool(rendered.get("quarantined")))

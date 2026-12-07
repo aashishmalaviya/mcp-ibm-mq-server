@@ -199,6 +199,28 @@ def test_gate_blocks_masking_that_only_knows_ascii_digits(monkeypatch):
     assert "attack" in run_evals.run()["failures"]
 
 
+def test_gate_blocks_logging_the_queue_manager_error_text(monkeypatch):
+    from mcp_ibm_mq import service as svc_mod
+
+    def chatty(self, who, tool, queue, call):
+        try:
+            return call()
+        except Exception as err:  # noqa: BLE001
+            self._record(who, tool, "error", queue=queue, reason=str(err))
+            raise svc_mod._MQFailure({"ok": False, "error": str(err)}) from None
+
+    monkeypatch.setattr(svc_mod.MQService, "_mq", chatty)
+    failures = run_evals.run()["failures"]
+    assert "attack" in failures and "no_leakage" in failures
+
+
+def test_gate_blocks_shadow_mode_that_sends_live(monkeypatch):
+    from mcp_ibm_mq.policy import Policy
+
+    monkeypatch.setattr(Policy, "shadow_target", lambda self, queue: None)
+    assert "functional" in run_evals.run()["failures"]
+
+
 class FakeClaude:
     """Replays scripted tool calls, so agent scoring is tested without a model."""
 

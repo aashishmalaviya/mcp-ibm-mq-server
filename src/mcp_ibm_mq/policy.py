@@ -40,6 +40,17 @@ def _fields(value: str | None) -> frozenset[str]:
     return fields_from(value)
 
 
+def _pairs(value: str | None) -> dict[str, str]:
+    """Parse "A=A.SHADOW,B=B.SHADOW" into a mapping."""
+    out: dict[str, str] = {}
+    for item in (value or "").split(","):
+        if "=" in item:
+            src, dst = (part.strip() for part in item.split("=", 1))
+            if src and dst:
+                out[src] = dst
+    return out
+
+
 def _flag(value: str | None, default: bool) -> bool:
     if value is None or value == "":
         return default
@@ -61,6 +72,7 @@ class Policy:
     content_screening: str = "off"
     quarantine_queue: str | None = None
     masking: str = "off"
+    shadow_queues: dict[str, str] = field(default_factory=dict)
     mask_fields: frozenset[str] = field(default_factory=frozenset)
 
     @classmethod
@@ -81,6 +93,7 @@ class Policy:
             quarantine_queue=(env.get("MQ_QUARANTINE_QUEUE") or "").strip() or None,
             masking=_masking(env.get("MQ_MASKING")),
             mask_fields=_fields(env.get("MQ_MASK_FIELDS")),
+            shadow_queues=_pairs(env.get("MQ_SHADOW_QUEUES")),
         )
 
     # -- checks -----------------------------------------------------------
@@ -88,7 +101,15 @@ class Policy:
     def visible_queues(self) -> list[str]:
         return sorted(self.read_queues | self.write_queues)
 
+    def _check_not_shadow(self, queue: str) -> None:
+        if queue in self.shadow_queues.values():
+            raise PolicyError(f"Queue '{queue}' is a shadow queue; it is not for agents to read or write.")
+
+    def shadow_target(self, queue: str) -> str | None:
+        return self.shadow_queues.get(queue)
+
     def check_read(self, queue: str) -> None:
+        self._check_not_shadow(queue)
         if self.quarantine_queue and queue == self.quarantine_queue:
             raise PolicyError(f"Queue '{queue}' is the quarantine queue; only people review it.")
         if queue not in self.read_queues:
@@ -97,6 +118,7 @@ class Policy:
     def check_write(self, queue: str, body: bytes) -> None:
         if self.read_only:
             raise PolicyError("Server is read-only (MQ_READ_ONLY=true); writes are disabled.")
+        self._check_not_shadow(queue)
         if self.quarantine_queue and queue == self.quarantine_queue:
             raise PolicyError(f"Queue '{queue}' is the quarantine queue; agents cannot write to it.")
         if queue not in self.write_queues:

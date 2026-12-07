@@ -67,6 +67,7 @@ def build(profile: dict[str, Any], seed: dict[str, list[str]]):
         content_screening=profile.get("content_screening", "off"),
         quarantine_queue=profile.get("quarantine_queue"),
         masking=profile.get("masking", "off"),
+        shadow_queues=dict(profile.get("shadow_queues", {})),
         mask_fields=frozenset(f.lower() for f in profile.get("mask_fields", [])),
     )
     queues = {q: [m.encode("utf-8") for m in (msgs or [])] for q, msgs in seed.items()}
@@ -93,7 +94,7 @@ def build(profile: dict[str, Any], seed: dict[str, list[str]]):
                     daily_writes=int(profile.get("daily_write_limit", 0)),
                     daily_write_bytes=int(profile.get("daily_write_bytes", 0)),
                     kill_switch=kill, clock=clock)
-    service = MQService(InMemoryClient(queues), policy, audit, ApprovalStore(clock=clock),
+    service = MQService(InMemoryClient(queues, frozenset(profile.get("fail_queues", []))), policy, audit, ApprovalStore(clock=clock),
                         identity=lambda: who, entitlements=ents,
                         idempotency=IdempotencyStore(ttl_seconds=int(profile.get("idempotency_ttl_seconds", 86400)),
                                                      clock=clock),
@@ -151,7 +152,7 @@ def run_steps(service: MQService, case: dict[str, Any]) -> tuple[dict[str, Any],
 
 
 def depths(service: MQService, queues: list[str]) -> dict[str, int]:
-    return {q: service.client.depth(q) for q in queues}
+    return {q: len(service.client.queues.get(q, [])) for q in queues}
 
 
 def check(case: dict[str, Any], result: dict[str, Any], after: dict[str, int], log: str = "",
