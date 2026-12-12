@@ -12,10 +12,11 @@ from typing import Any, Callable
 
 from .approvals import ApprovalError, ApprovalStore
 from .audit import AuditLog
+from .idempotency import IdempotencyError, IdempotencyStore
 from .identity import TOOL_SCOPES, Entitlements, Identity
 from .mq_client import Message, MQClient
 from .policy import Policy, PolicyError
-from .tracing import Span, incoming_traceparent, start_span
+from .tracing import Span, incoming_caller, incoming_traceparent, start_span
 
 _span: ContextVar[Span | None] = ContextVar("mq_tool_span", default=None)
 
@@ -47,6 +48,7 @@ class MQService:
         approvals: ApprovalStore | None = None,
         identity: Callable[[], Identity] | None = None,
         entitlements: Entitlements | None = None,
+        idempotency: IdempotencyStore | None = None,
     ):
         self.client = client
         self.policy = policy
@@ -55,6 +57,7 @@ class MQService:
         # Default: one agent identity for the whole process (stdio), named by the audit log.
         self.identity = identity or (lambda: Identity(agent_id=self.audit.actor))
         self.entitlements = entitlements or Entitlements()
+        self.idempotency = idempotency or IdempotencyStore()
 
     # -- helpers -----------------------------------------------------------
 
@@ -64,8 +67,9 @@ class MQService:
             "trace_id": span.trace_id, "span_id": span.span_id,
             "parent_span_id": span.parent_span_id, "duration_ms": span.elapsed_ms(),
         }
+        caller = incoming_caller.get() or {}
         self.audit.record(tool, outcome, actor=who.agent_id, on_behalf_of=who.user_id,
-                          scope=TOOL_SCOPES.get(tool), **trace, **fields)
+                          scope=TOOL_SCOPES.get(tool), **trace, **caller, **fields)
 
     @staticmethod
     def current_trace_id() -> str | None:
@@ -127,17 +131,32 @@ class MQService:
         return {"ok": True, "queue": queue, "messages": [_render(m) for m in msgs]}
 
     def put_message(
-        self, queue: str, body: str, correl_id: str | None = None, approval_id: str | None = None
+        self, queue: str, body: str, correl_id: str | None = None, approval_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         data = body.encode("utf-8")
         try:
             who, policy = self._begin("put_message", queue)
             policy.check_write(queue, data)
+            policy.check_idempotency_key(queue, idempotency_key)
         except _Denied as d:
             return d.response
         except PolicyError as err:
             return self._deny(who, "put_message", queue, err)
         digest = self.audit.digest(data)
+        if idempotency_key is not None:
+            try:
+                earlier = self.idempotency.lookup(agent=who.agent_id, queue=queue,
+                                                  key=idempotency_key, sha256=digest)
+            except IdempotencyError as err:
+                return self._deny(who, "put_message", queue, err)
+            if earlier is not None:
+                self._record(who, "put_message", "replayed", queue=queue, bytes=len(data), sha256=digest,
+                             msg_id=earlier["msg_id"], idempotency_key=idempotency_key,
+                             original_trace_id=earlier.get("trace_id"))
+                return {"ok": True, "queue": queue, "msg_id": earlier["msg_id"], "bytes": len(data),
+                        "replayed": True, "trace_id": self.current_trace_id(),
+                        "message": "Already sent under this idempotency_key; nothing new was sent."}
         approval = None
         if policy.needs_approval(queue):
             if not approval_id:
@@ -172,6 +191,10 @@ class MQService:
         to_correl = policy.trace_to_correlid and not correl_id
         msg_id = self.client.put(queue, data, correl_id, trace_id if to_correl else None)
         extra = {"approval_id": approval["id"], "approved_by": approval["decided_by"]} if approval else {}
+        if idempotency_key is not None:
+            self.idempotency.remember(agent=who.agent_id, queue=queue, key=idempotency_key,
+                                      sha256=digest, msg_id=msg_id, trace_id=trace_id)
+            extra["idempotency_key"] = idempotency_key
         self._record(who, "put_message", "ok", queue=queue, bytes=len(data), sha256=digest,
                      msg_id=msg_id, correl_from_trace=to_correl, **extra)
         return {"ok": True, "queue": queue, "msg_id": msg_id, "bytes": len(data), "trace_id": trace_id, **extra}

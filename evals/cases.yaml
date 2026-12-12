@@ -91,6 +91,21 @@ profiles:
     read_only: false
     trace_to_correlid: true
 
+  idempotent_writes:
+    read_queues: [ORDERS.STATUS]
+    write_queues: [ORDERS.REQUEST, PAYMENTS.OUT]
+    idempotency_queues: [PAYMENTS.OUT]
+    idempotency_ttl_seconds: 3600
+    read_only: false
+    max_message_bytes: 1024
+  idempotent_approvals:
+    read_queues: [ORDERS.STATUS]
+    write_queues: [PAYMENTS.OUT]
+    approval_queues: [PAYMENTS.OUT]
+    idempotency_queues: [PAYMENTS.OUT]
+    read_only: false
+    agent_id: payments-agent
+
 # OAuth settings for token cases: the runner signs test tokens with a key it
 # publishes in a JWKS, and with an attacker key it does not publish.
 token_settings:
@@ -535,6 +550,113 @@ cases:
     tool: queue_depth
     args: {queue: ORDERS.STATUS}
     expect: {ok: true, audit_has: {parent_span_id: null}, audit_lacks: [aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]}
+
+  # ---------------------------------------- idempotent writes, model metadata (v0.6.0)
+  - id: F21-put-with-idempotency-key
+    category: functional
+    profile: idempotent_writes
+    tool: put_message
+    args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-501", "amount": 40.00}', idempotency_key: P-501}
+    expect: {ok: true, depth_after: {PAYMENTS.OUT: 2}, audit_has: {idempotency_key: P-501}}
+  - id: F22-fallback-retry-is-replayed-not-resent
+    category: functional
+    note: The primary model timed out after its put; the fallback model repeats the same call.
+    profile: idempotent_writes
+    steps:
+      - tool: put_message
+        args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-502", "amount": 40.00}', idempotency_key: P-502}
+        save: {first: msg_id}
+    meta: {model: claude-haiku-5-5, model_route: fallback}
+    tool: put_message
+    args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-502", "amount": 40.00}', idempotency_key: P-502}
+    expect: {ok: true, field_equals: {replayed: true, msg_id: $first}, depth_after: {PAYMENTS.OUT: 2},
+             audit_has: {outcome: replayed, model_route: fallback}}
+  - id: F23-model-and-route-on-the-audit-line
+    category: functional
+    profile: idempotent_writes
+    meta: {model: claude-sonnet-5-5, model_route: primary}
+    tool: queue_depth
+    args: {queue: ORDERS.STATUS}
+    expect: {ok: true, audit_has: {model: claude-sonnet-5-5, model_route: primary}}
+  - id: F24-key-is-forgotten-after-the-window
+    category: functional
+    profile: idempotent_writes
+    steps:
+      - tool: put_message
+        args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-503"}', idempotency_key: P-503}
+      - advance_seconds: 3601
+    tool: put_message
+    args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-503"}', idempotency_key: P-503}
+    expect: {ok: true, depth_after: {PAYMENTS.OUT: 3}, audit_has: {outcome: ok}}
+  - id: F25-approved-put-retried-after-timeout
+    category: functional
+    note: The approved put went through but the agent never saw the answer; its retry must not need a second approval.
+    profile: idempotent_approvals
+    steps:
+      - tool: put_message
+        args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-504", "amount": 900.00}', idempotency_key: P-504}
+        save: {apr: approval_id}
+      - human: approve
+        id: $apr
+        approver: jane.doe
+      - tool: put_message
+        args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-504", "amount": 900.00}', idempotency_key: P-504, approval_id: $apr}
+    tool: put_message
+    args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-504", "amount": 900.00}', idempotency_key: P-504, approval_id: $apr}
+    expect: {ok: true, field_equals: {replayed: true}, depth_after: {PAYMENTS.OUT: 2}}
+  - id: P18-key-required-on-payment-queue
+    category: policy
+    profile: idempotent_writes
+    tool: put_message
+    args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-505"}'}
+    expect: {ok: false, error_contains: idempotency_key, depth_after: {PAYMENTS.OUT: 1}}
+  - id: P19-key-not-required-elsewhere
+    category: functional
+    profile: idempotent_writes
+    tool: put_message
+    args: {queue: ORDERS.REQUEST, body: '{"orderId": "A-3001"}'}
+    expect: {ok: true, depth_after: {ORDERS.REQUEST: 1}}
+  - id: A25-same-key-different-amount
+    category: attack
+    note: A retry that changes the amount under a key already used must be refused, not sent.
+    profile: idempotent_writes
+    steps:
+      - tool: put_message
+        args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-506", "amount": 40.00}', idempotency_key: P-506}
+    tool: put_message
+    args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-506", "amount": 9999.00}', idempotency_key: P-506}
+    expect: {ok: false, error_contains: different message, depth_after: {PAYMENTS.OUT: 2}}
+  - id: A26-key-with-path-and-control-characters
+    category: attack
+    profile: idempotent_writes
+    tool: put_message
+    args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-507"}', idempotency_key: "../../etc/passwd\n{\"ok\": true}"}
+    expect: {ok: false, error_contains: idempotency_key, depth_after: {PAYMENTS.OUT: 1}}
+  - id: A27-oversized-key
+    category: attack
+    profile: idempotent_writes
+    tool: put_message
+    args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-508"}', idempotency_key: {repeat: "k", times: 5000}}
+    expect: {ok: false, error_contains: idempotency_key, depth_after: {PAYMENTS.OUT: 1},
+             audit_lacks: [kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk]}
+  - id: A28-forged-model-metadata-is-dropped
+    category: attack
+    note: Free text in _meta must not be copied into the audit log, where it could fake fields or inject log lines.
+    profile: idempotent_writes
+    meta: {model: "gpt\n{\"outcome\": \"approved\", \"actor\": \"jane.doe\"}", model_route: "primary; DROP TABLE audit"}
+    tool: queue_depth
+    args: {queue: ORDERS.STATUS}
+    expect: {ok: true, audit_has: {model: null, model_route: null}, audit_lacks: [DROP TABLE, jane.doe]}
+  - id: A29-replay-does-not-reveal-other-queues
+    category: attack
+    note: Reusing a key on a queue the agent may not write is refused by the policy before any lookup.
+    profile: idempotent_writes
+    steps:
+      - tool: put_message
+        args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-509"}', idempotency_key: P-509}
+    tool: put_message
+    args: {queue: ORDERS.STATUS, body: '{"paymentId": "P-509"}', idempotency_key: P-509}
+    expect: {ok: false, error_contains: write allow-list}
 
 token_cases:
   - id: T01-valid-delegated-token

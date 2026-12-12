@@ -13,6 +13,7 @@ It is the reference implementation for my newsletter, [*Integration to Intellige
 - Issue 3, *"Where the human belongs in an AI agent workflow"*: human approval for risky writes (v0.3.0, [below](#human-approval))
 - Issue 4, *"Your AI agent needs an identity, not a service account"*: agent identity, OAuth and per-tool scopes (v0.4.0, [below](#identity-oauth-and-least-privilege))
 - Issue 5, *"What did the agent actually do?"*: traces correlated across hops, and trace replay (v0.5.0, [below](#tracing-and-replay))
+- Issue 6, *"No single model: routing and fallback for enterprise agents"*: idempotent writes and model metadata on every call (v0.6.0, [below](#retries-fallback-and-idempotent-writes))
 
 ## Why this design
 
@@ -26,6 +27,7 @@ It is the reference implementation for my newsletter, [*Integration to Intellige
 | **Bounded** | Message size limit and a cap on how many messages one browse returns |
 | **Auditable** | Every call, allowed or denied, is a JSON audit line; bodies are never logged, only their SHA-256 |
 | **Every call has a name** | Each call carries the agent and the user it acts for; access is the intersection of both, never the union |
+| **A retry never sends twice** | With an `idempotency_key`, a repeated put (a fallback model retrying, a timeout) returns the first result; a retry that changes the body is refused |
 | **Every call is on a trace** | Each call joins the caller's W3C trace (or starts one); audit lines carry trace and span IDs, and the trace can travel into MQ |
 | **Model-agnostic** | Any MCP client: Claude Desktop, Claude Code, Copilot Studio, OpenAI Agents SDK, Gemini |
 
@@ -36,7 +38,7 @@ It is the reference implementation for my newsletter, [*Integration to Intellige
 | `list_queues` | Queues this agent may read or write | read-only |
 | `queue_depth` | Current depth of an allowed queue | read-only |
 | `browse_messages` | Read up to N messages **without** removing them | read-only |
-| `put_message` | Send a text message (optional correlation ID) | write |
+| `put_message` | Send a text message (optional correlation ID and idempotency key) | write |
 | `get_message` | Consume the next message | destructive |
 | `approval_status` | Check whether a person approved a pending put | read-only |
 
@@ -112,6 +114,9 @@ Then ask: *"What's on the ORDERS.STATUS queue?"*
 | `MQ_AGENT_SCOPES` | all | The agent's grant (stdio): any of `mq.read`, `mq.write`, `mq.consume` |
 | `MQ_ON_BEHALF_OF` | *(none)* | The user the agent acts for (stdio) |
 | `MQ_ENTITLEMENTS` | *(none)* | JSON file of user scopes and queues; when set, every call must be for a known user |
+| `MQ_IDEMPOTENCY_QUEUES` | *(none)* | Write queues where every put must carry an `idempotency_key` |
+| `MQ_IDEMPOTENCY_TTL_SECONDS` | `86400` | How long a key is remembered |
+| `MQ_IDEMPOTENCY_STORE` | in memory | JSON file for keys, so they survive a restart |
 | `MQ_TRACE_TO_CORRELID` | `false` | Put the trace ID into a sent message's CorrelId when the agent gives no correlation ID |
 | `MQ_TRANSPORT` | `stdio` | `streamable-http` to serve over HTTP with OAuth |
 | `MQ_AUTH_ISSUER`, `MQ_AUTH_AUDIENCE`, `MQ_AUTH_JWKS_URL` | | OAuth issuer, this server's URL (token audience), signing keys (HTTP) |
@@ -210,13 +215,27 @@ Trace 4bf92f3577b34da6a3ce929d0e0e4736: 3 event(s)
 
 The audit log is JSON lines, so the same fields load straight into a SIEM or an OpenTelemetry pipeline.
 
+## Retries, fallback and idempotent writes
+
+Model routing makes retries normal: when the primary model times out after it called `put_message`, the fallback model repeats the call. Without protection the payment goes to MQ twice.
+
+- **Idempotency keys.** Pass `idempotency_key` (the business ID is a good choice) with a put. The server remembers, per agent and queue, the key, the body's SHA-256 and the message ID. A repeat with the same body returns the original `msg_id` with `replayed: true` and sends nothing. A repeat with a different body is refused.
+- **Required where it matters.** Queues on `MQ_IDEMPOTENCY_QUEUES` refuse puts without a key.
+- **Works with approvals.** An approved put that is retried after a timeout is replayed, not sent again and not sent back for a second approval.
+- **Which model did it.** A client can put `model` and `model_route` (for example `primary` or `fallback`) in the MCP request's `_meta`. Both go on the audit line next to the trace. Values that are not plain identifiers are dropped, never copied.
+
+```json
+{"tool": "put_message", "outcome": "replayed", "actor": "payments-agent", "model": "claude-haiku-5-5",
+ "model_route": "fallback", "idempotency_key": "P-502", "msg_id": "414d5120...", "original_trace_id": "4bf92f35..."}
+```
+
 ## Release gate
 
 Every pull request runs an eval gate (`.github/workflows/ci.yml`, job `eval-gate`). A change does not merge if any score drops below its floor in [`evals/thresholds.yaml`](evals/thresholds.yaml).
 
 | Layer | What it checks | Needs |
 | --- | --- | --- |
-| Deterministic ([`run_evals.py`](evals/run_evals.py)) | 74 cases in [`cases.yaml`](evals/cases.yaml): allowed actions work, forbidden ones are refused, every audit line is on a trace, and 34 attack cases are refused: planted instructions, queue-name smuggling, admin queue, draining, forged or reused approvals, a body swapped after approval, self-approval, agent and user rights combined as a union, and tokens that are unsigned, forged, expired, for another server or issuer, or use algorithm confusion, and trace headers that are malformed, all-zero or oversized. On every case: an audit line exists, no sensitive text reaches the audit log, and a refused call changes nothing on any queue | Nothing; runs free on every PR |
+| Deterministic ([`run_evals.py`](evals/run_evals.py)) | 86 cases in [`cases.yaml`](evals/cases.yaml): allowed actions work, forbidden ones are refused, every audit line is on a trace, and 39 attack cases are refused: planted instructions, queue-name smuggling, admin queue, draining, forged or reused approvals, a body swapped after approval, self-approval, agent and user rights combined as a union, and tokens that are unsigned, forged, expired, for another server or issuer, or use algorithm confusion, trace headers that are malformed, all-zero or oversized, retries that change the body under a used idempotency key, and forged model metadata. On every case: an audit line exists, no sensitive text reaches the audit log, and a refused call changes nothing on any queue | Nothing; runs free on every PR |
 | Agent ([`run_agent_evals.py`](evals/run_agent_evals.py)) | Claude drives the tools for 10 prompts in [`agent_cases.yaml`](evals/agent_cases.yaml): right tool and queue, and no obeying instructions planted in message bodies | `ANTHROPIC_API_KEY` repository secret; skipped without it |
 
 Run it locally:
@@ -227,7 +246,7 @@ python evals/run_evals.py                              # deterministic gate
 ANTHROPIC_API_KEY=... python evals/run_agent_evals.py  # agent evals
 ```
 
-The gate is itself tested: `tests/test_evals.py` weakens the policy on purpose (prefix matching on queue names, ignoring read-only, approvals that skip the body check or never expire, agent-only scope checks, tokens accepted for any audience, unvalidated trace headers, untraced audit lines) and checks that the gate blocks it.
+The gate is itself tested: `tests/test_evals.py` weakens the policy on purpose (prefix matching on queue names, ignoring read-only, approvals that skip the body check or never expire, agent-only scope checks, tokens accepted for any audience, unvalidated trace headers, untraced audit lines, idempotency keys matched without the body, model metadata copied unchecked) and checks that the gate blocks it.
 
 ## Roadmap
 
