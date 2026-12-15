@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.6.0: retries, fallback and idempotent writes
+
+Companion to *Integration to Intelligence* issue 6, "No single model: routing and fallback for enterprise agents".
+
+- `put_message` takes an `idempotency_key`: a repeated put with the same body returns the original `msg_id` with `replayed: true` and sends nothing; the same key with a different body is refused
+- `MQ_IDEMPOTENCY_QUEUES` makes the key mandatory on chosen queues (payments, account changes); `MQ_IDEMPOTENCY_TTL_SECONDS` and `MQ_IDEMPOTENCY_STORE` set the window and persistence
+- An approved put retried after a timeout is replayed, not sent twice and not sent back for approval
+- `model` and `model_route` from the request's `_meta` go on every audit line; malformed values are dropped
+- 12 new eval cases (86 in total), including a retry that changes the amount, path and control characters in keys, and forged model metadata; gate tests for keys matched without the body and metadata copied unchecked
+- Defaults unchanged: without a key or `MQ_IDEMPOTENCY_QUEUES` puts behave as in v0.5.0
+
 ## v0.5.0: traces correlated across hops
 
 Companion to *Integration to Intelligence* issue 5, "What did the agent actually do? Tracing AI agents for incident review".

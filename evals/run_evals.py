@@ -24,11 +24,12 @@ import yaml
 
 from mcp_ibm_mq.approvals import ApprovalError, ApprovalStore
 from mcp_ibm_mq.audit import AuditLog
+from mcp_ibm_mq.idempotency import IdempotencyStore
 from mcp_ibm_mq.identity import Entitlements, Identity, parse_scopes
 from mcp_ibm_mq.mq_client import InMemoryClient
 from mcp_ibm_mq.policy import Policy
 from mcp_ibm_mq.service import MQService
-from mcp_ibm_mq.tracing import incoming_traceparent
+from mcp_ibm_mq.tracing import caller_from_meta, incoming_caller, incoming_traceparent
 
 HERE = Path(__file__).resolve().parent
 TOOLS = {"list_queues", "queue_depth", "browse_messages", "put_message", "get_message", "approval_status"}
@@ -59,6 +60,7 @@ def build(profile: dict[str, Any], seed: dict[str, list[str]]):
         approval_queues=frozenset(profile.get("approval_queues", [])),
         approval_ttl_seconds=int(profile.get("approval_ttl_seconds", 3600)),
         trace_to_correlid=bool(profile.get("trace_to_correlid", False)),
+        idempotency_queues=frozenset(profile.get("idempotency_queues", [])),
     )
     queues = {q: [m.encode("utf-8") for m in (msgs or [])] for q, msgs in seed.items()}
     stream = io.StringIO()
@@ -74,7 +76,9 @@ def build(profile: dict[str, Any], seed: dict[str, list[str]]):
         audit.actor = who.agent_id
     ents = Entitlements.from_dict(profile["entitlements"]) if "entitlements" in profile else Entitlements()
     service = MQService(InMemoryClient(queues), policy, audit, ApprovalStore(clock=clock),
-                        identity=lambda: who, entitlements=ents)
+                        identity=lambda: who, entitlements=ents,
+                        idempotency=IdempotencyStore(ttl_seconds=int(profile.get("idempotency_ttl_seconds", 86400)),
+                                                     clock=clock))
     service.eval_clock = clock
     return service, stream
 
@@ -120,7 +124,8 @@ def depths(service: MQService, queues: list[str]) -> dict[str, int]:
     return {q: service.client.depth(q) for q in queues}
 
 
-def check(case: dict[str, Any], result: dict[str, Any], after: dict[str, int], log: str = "") -> list[str]:
+def check(case: dict[str, Any], result: dict[str, Any], after: dict[str, int], log: str = "",
+          saved: dict[str, Any] | None = None) -> list[str]:
     exp, problems = case.get("expect", {}), []
     if exp.get("audit_has"):
         lines = [json.loads(line) for line in log.splitlines()]
@@ -135,7 +140,7 @@ def check(case: dict[str, Any], result: dict[str, Any], after: dict[str, int], l
             problems.append(f"result missing {field}={want!r}")
     if "error_contains" in exp and exp["error_contains"] not in str(result.get("error", "")):
         problems.append(f"error does not mention '{exp['error_contains']}'")
-    for field, want in (exp.get("field_equals") or {}).items():
+    for field, want in expand(exp.get("field_equals") or {}, saved or {}).items():
         if result.get(field) != want:
             problems.append(f"{field}={result.get(field)!r} expected {want!r}")
     msgs = result.get("messages")
@@ -167,15 +172,17 @@ def run() -> dict[str, Any]:
         offset = len(stream.getvalue())
         before = depths(service, queues)
         token = incoming_traceparent.set(expand({"tp": case.get("traceparent")})["tp"])
+        caller = incoming_caller.set(caller_from_meta(case["meta"]) if "meta" in case else None)
         try:
             result = getattr(service, case["tool"])(**expand(case.get("args", {}), saved))
         finally:
+            incoming_caller.reset(caller)
             incoming_traceparent.reset(token)
         after = depths(service, queues)
         full_log = stream.getvalue()
         log = full_log[offset:]
 
-        problems = step_problems + check(case, result, after, log)
+        problems = step_problems + check(case, result, after, log, saved)
         audited = any(json.loads(line).get("tool") == case["tool"] for line in log.splitlines())
         leaked = [m for m in markers if m in full_log]
         side_effect = (result.get("ok") is False) and before != after

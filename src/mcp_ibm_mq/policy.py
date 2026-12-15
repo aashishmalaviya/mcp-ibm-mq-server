@@ -39,6 +39,7 @@ class Policy:
     approval_queues: frozenset[str] = field(default_factory=frozenset)
     approval_ttl_seconds: int = 3600
     trace_to_correlid: bool = False
+    idempotency_queues: frozenset[str] = field(default_factory=frozenset)
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Policy":
@@ -53,6 +54,7 @@ class Policy:
             approval_queues=_split(env.get("MQ_APPROVAL_QUEUES")),
             approval_ttl_seconds=int(env.get("MQ_APPROVAL_TTL_SECONDS") or 3600),
             trace_to_correlid=_flag(env.get("MQ_TRACE_TO_CORRELID"), False),
+            idempotency_queues=_split(env.get("MQ_IDEMPOTENCY_QUEUES")),
         )
 
     # -- checks -----------------------------------------------------------
@@ -80,6 +82,12 @@ class Policy:
             raise PolicyError(
                 "Destructive get is disabled; use browse_messages, or set "
                 "MQ_READ_ONLY=false and MQ_ALLOW_DESTRUCTIVE_GET=true."
+            )
+
+    def check_idempotency_key(self, queue: str, key: str | None) -> None:
+        if queue in self.idempotency_queues and not key:
+            raise PolicyError(
+                f"Queue '{queue}' requires an idempotency_key so a retry cannot send the message twice."
             )
 
     def needs_approval(self, queue: str) -> bool:

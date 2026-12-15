@@ -18,15 +18,18 @@ from .identity import Entitlements, Identity
 from .mq_client import InMemoryClient, PyMQIClient
 from .policy import Policy
 from .service import MQService
-from .tracing import incoming_traceparent, traceparent_from_context
+from .idempotency import IdempotencyStore
+from .tracing import caller_from_context, incoming_caller, incoming_traceparent, traceparent_from_context
 
 
 def _traced(ctx: Context | None, call):
     """Run one tool call inside the caller's trace (traceparent from _meta or HTTP headers)."""
     token = incoming_traceparent.set(traceparent_from_context(ctx) if ctx is not None else None)
+    caller = incoming_caller.set(caller_from_context(ctx) if ctx is not None else None)
     try:
         return call()
     finally:
+        incoming_caller.reset(caller)
         incoming_traceparent.reset(token)
 
 
@@ -41,7 +44,8 @@ def build_service(identity=None) -> MQService:
         fixed = Identity.from_env()
         identity = lambda: fixed  # noqa: E731
     return MQService(client, policy, AuditLog(), ApprovalStore.from_env(),
-                     identity=identity, entitlements=Entitlements.from_env())
+                     identity=identity, entitlements=Entitlements.from_env(),
+                     idempotency=IdempotencyStore.from_env())
 
 
 def http_auth_from_env():
@@ -99,7 +103,7 @@ def create_server(service: MQService | None = None, *, token_verifier=None, auth
     @mcp.tool(annotations=write)
     def put_message(
         queue: str, body: str, correl_id: str | None = None, approval_id: str | None = None,
-        ctx: Context | None = None,
+        idempotency_key: str | None = None, ctx: Context | None = None,
     ) -> dict:
         """Send a text message to a write-allowed queue. Disabled when read-only.
 
@@ -107,8 +111,11 @@ def create_server(service: MQService | None = None, *, token_verifier=None, auth
         status "approval_required" and an approval_id; nothing is sent. Once a
         person approves, call again with the same queue, the same body and that
         approval_id. You cannot approve requests yourself.
+
+        Pass an idempotency_key (for example the business ID) so a retry of the
+        same put returns the first result instead of sending the message twice.
         """
-        return _traced(ctx, lambda: svc.put_message(queue, body, correl_id, approval_id))
+        return _traced(ctx, lambda: svc.put_message(queue, body, correl_id, approval_id, idempotency_key))
 
     @mcp.tool(annotations=read)
     def approval_status(approval_id: str, ctx: Context | None = None) -> dict:
