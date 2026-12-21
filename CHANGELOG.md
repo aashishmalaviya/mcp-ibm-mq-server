@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.7.0: untrusted content, injection screening and quarantine
+
+Companion to *Integration to Intelligence* issue 7, "The attack is in the data".
+
+- `MQ_CONTENT_SCREENING=flag`: every message returned by `browse_messages` and `get_message` is marked `untrusted`, invisible characters are removed, and text that reads like instructions to a model carries `content_flags`
+- `MQ_CONTENT_SCREENING=quarantine`: flagged messages come back without their body; a consumed flagged message is moved to `MQ_QUARANTINE_QUEUE`, which agents can neither read nor write
+- Rules for instruction overrides, chat role markers, persona switches, tool-call requests and secret requests, run on NFKC-normalised text with zero-width and tag characters removed
+- The audit line records flag names and counts, never the text
+- 12 new eval cases (98 in total), with a new `INBOUND.EMAIL` seed queue of disguised injections; gate tests for screening only raw text and a quarantine that only flags
+- Default is `off`: behaviour unchanged from v0.6.0
+
 ## v0.6.0: retries, fallback and idempotent writes
 
 Companion to *Integration to Intelligence* issue 6, "No single model: routing and fallback for enterprise agents".

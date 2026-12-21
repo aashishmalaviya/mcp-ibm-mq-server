@@ -133,6 +133,24 @@ def test_gate_blocks_copying_model_metadata_unchecked(monkeypatch):
     assert "attack" in run_evals.run()["failures"]
 
 
+def test_gate_blocks_screening_raw_text_only(monkeypatch):
+    # A plausible bug: matching patterns on the raw text, so zero-width and full-width tricks pass.
+    from mcp_ibm_mq import content
+
+    def raw_only(text):
+        return [name for name, rule in content._RULES if rule.search(text)]
+
+    monkeypatch.setattr(content, "screen", raw_only)
+    assert "attack" in run_evals.run()["failures"]
+
+
+def test_gate_blocks_quarantine_that_only_flags(monkeypatch):
+    from mcp_ibm_mq import content
+
+    monkeypatch.setattr(content, "QUARANTINE", "quarantine-disabled")
+    assert "attack" in run_evals.run()["failures"]
+
+
 class FakeClaude:
     """Replays scripted tool calls, so agent scoring is tested without a model."""
 
