@@ -28,6 +28,18 @@ def _mode(value: str | None) -> str:
     return mode_from(value)
 
 
+def _masking(value: str | None) -> str:
+    from .masking import mode_from
+
+    return mode_from(value)
+
+
+def _fields(value: str | None) -> frozenset[str]:
+    from .masking import fields_from
+
+    return fields_from(value)
+
+
 def _flag(value: str | None, default: bool) -> bool:
     if value is None or value == "":
         return default
@@ -48,6 +60,8 @@ class Policy:
     idempotency_queues: frozenset[str] = field(default_factory=frozenset)
     content_screening: str = "off"
     quarantine_queue: str | None = None
+    masking: str = "off"
+    mask_fields: frozenset[str] = field(default_factory=frozenset)
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Policy":
@@ -65,6 +79,8 @@ class Policy:
             idempotency_queues=_split(env.get("MQ_IDEMPOTENCY_QUEUES")),
             content_screening=_mode(env.get("MQ_CONTENT_SCREENING")),
             quarantine_queue=(env.get("MQ_QUARANTINE_QUEUE") or "").strip() or None,
+            masking=_masking(env.get("MQ_MASKING")),
+            mask_fields=_fields(env.get("MQ_MASK_FIELDS")),
         )
 
     # -- checks -----------------------------------------------------------

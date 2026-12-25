@@ -19,6 +19,7 @@ from .mq_client import InMemoryClient, PyMQIClient
 from .policy import Policy
 from .service import MQService
 from .idempotency import IdempotencyStore
+from .limits import Limits
 from .tracing import caller_from_context, incoming_caller, incoming_traceparent, traceparent_from_context
 
 
@@ -45,7 +46,7 @@ def build_service(identity=None) -> MQService:
         identity = lambda: fixed  # noqa: E731
     return MQService(client, policy, AuditLog(), ApprovalStore.from_env(),
                      identity=identity, entitlements=Entitlements.from_env(),
-                     idempotency=IdempotencyStore.from_env())
+                     idempotency=IdempotencyStore.from_env(), limits=Limits.from_env())
 
 
 def http_auth_from_env():

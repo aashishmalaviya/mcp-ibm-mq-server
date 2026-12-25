@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.9.0: mask personal data before the model sees it
+
+Companion to *Integration to Intelligence* issue 9, "Mask it before the model sees it".
+
+- `MQ_MASKING=on`: card numbers (Luhn), US SSNs, IBANs (mod-97) and email addresses are masked in `browse_messages` and `get_message` results, keeping the last four where useful
+- `MQ_MASK_FIELDS`: JSON fields masked at any depth, case-insensitive
+- New scope `mq.unmask`, never granted by default; unmasked data needs it on both the agent and, with entitlements, the user
+- Checksums keep order and tracking numbers readable; untouched messages keep their exact text; Unicode digits are caught
+- Audit lines carry masked counts by kind, never values
+- 12 new eval cases (126 in total), including full-width digits in nested JSON and agent-only unmask grants; gate tests for unmasking on the agent grant alone and ASCII-only matching
+- Default is `off`: behaviour unchanged from v0.8.0
+
+## v0.8.0: budgets, rate limits and a kill switch
+
+Companion to *Integration to Intelligence* issue 8, "Every agent needs a budget and an off switch".
+
+- `MQ_RATE_LIMIT`: tool calls per agent per minute, sliding window; refused calls count; refusals carry `retry_after_seconds`
+- `MQ_DAILY_WRITE_LIMIT` and `MQ_DAILY_WRITE_BYTES`: messages and bytes per agent per UTC day; replays are free, new keys are not; `list_queues` reports usage
+- `MQ_KILL_SWITCH`: a file that stops all agents or the ones listed, checked on every call, no restart needed; an unreadable file stops everyone
+- 16 new eval cases (114 in total), including an approved payment after the kill switch and fresh idempotency keys used to dodge the budget; gate tests for a kill switch that fails open and a rate limit that ignores refused calls
+- All limits are off by default: behaviour unchanged from v0.7.0
+
 ## v0.7.0: untrusted content, injection screening and quarantine
 
 Companion to *Integration to Intelligence* issue 7, "The attack is in the data".
