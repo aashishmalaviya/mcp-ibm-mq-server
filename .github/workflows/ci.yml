@@ -34,6 +34,9 @@ jobs:
           PYTHONPATH: src:evals
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           EVAL_MODEL: ${{ vars.EVAL_MODEL || 'claude-sonnet-5-5' }}
+      - name: Evidence pack (control map, eval results, findings)
+        if: always()
+        run: mcp-ibm-mq-evidence --out evidence --eval-report eval-report.json --strict
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -41,4 +44,5 @@ jobs:
           path: |
             eval-report.json
             agent-eval-report.json
+            evidence/
           if-no-files-found: ignore
