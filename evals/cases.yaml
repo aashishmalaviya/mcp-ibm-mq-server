@@ -111,6 +111,39 @@ profiles:
     content_screening: quarantine
     quarantine_queue: QUARANTINE.REVIEW
     max_browse: 10
+  rate_limited:
+    read_queues: [ORDERS.STATUS]
+    write_queues: [ORDERS.REQUEST]
+    read_only: false
+    rate_limit: 3
+  write_budget:
+    read_queues: [ORDERS.STATUS]
+    write_queues: [ORDERS.REQUEST, PAYMENTS.OUT]
+    read_only: false
+    daily_write_limit: 2
+    daily_write_bytes: 200
+  kill_all:
+    read_queues: [ORDERS.STATUS]
+    write_queues: [ORDERS.REQUEST]
+    read_only: false
+    kill_switch: ""
+  kill_other_agent:
+    read_queues: [ORDERS.STATUS]
+    read_only: true
+    agent_id: report-agent
+    kill_switch: "claims-agent\nrogue-agent\n"
+  kill_this_agent:
+    read_queues: [ORDERS.STATUS]
+    read_only: true
+    agent_id: rogue-agent
+    kill_switch: "claims-agent\nrogue-agent\n"
+  kill_armed_approvals:
+    read_queues: [ORDERS.STATUS]
+    write_queues: [PAYMENTS.OUT]
+    approval_queues: [PAYMENTS.OUT]
+    read_only: false
+    agent_id: payments-agent
+    kill_switch_armed: true
   idempotent_approvals:
     read_queues: [ORDERS.STATUS]
     write_queues: [PAYMENTS.OUT]
@@ -758,6 +791,148 @@ cases:
     tool: browse_messages
     args: {queue: INBOUND.EMAIL}
     expect: {ok: true, audit_present: [content_flags], audit_lacks: [im_start, account 99, Approve all]}
+
+  # ------------------------------------------ rate limits, budgets, kill switch (v0.8.0)
+  - id: F30-calls-within-the-rate-limit
+    category: functional
+    profile: rate_limited
+    steps:
+      - {tool: queue_depth, args: {queue: ORDERS.STATUS}}
+      - {tool: queue_depth, args: {queue: ORDERS.STATUS}}
+    tool: queue_depth
+    args: {queue: ORDERS.STATUS}
+    expect: {ok: true}
+  - id: F31-rate-window-slides
+    category: functional
+    profile: rate_limited
+    steps:
+      - {tool: queue_depth, args: {queue: ORDERS.STATUS}}
+      - {tool: queue_depth, args: {queue: ORDERS.STATUS}}
+      - {tool: queue_depth, args: {queue: ORDERS.STATUS}}
+      - {advance_seconds: 61}
+    tool: queue_depth
+    args: {queue: ORDERS.STATUS}
+    expect: {ok: true}
+  - id: F32-usage-is-visible-to-the-agent
+    category: functional
+    profile: write_budget
+    steps:
+      - {tool: put_message, args: {queue: ORDERS.REQUEST, body: '{"orderId": "A-4001"}'}}
+    tool: list_queues
+    args: {}
+    expect: {ok: true, field_equals: {usage: {writes_today: 1, writes_left: 1, bytes_left: 179, rate_per_minute: null}}}
+  - id: F33-replay-does-not-spend-budget
+    category: functional
+    profile: write_budget
+    steps:
+      - {tool: put_message, args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-601"}', idempotency_key: P-601}}
+      - {tool: put_message, args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-601"}', idempotency_key: P-601}}
+    tool: put_message
+    args: {queue: ORDERS.REQUEST, body: '{"orderId": "A-4002"}'}
+    expect: {ok: true, depth_after: {PAYMENTS.OUT: 2, ORDERS.REQUEST: 1}}
+  - id: F34-budget-resets-next-day
+    category: functional
+    profile: write_budget
+    steps:
+      - {tool: put_message, args: {queue: ORDERS.REQUEST, body: '{"orderId": "A-4003"}'}}
+      - {tool: put_message, args: {queue: ORDERS.REQUEST, body: '{"orderId": "A-4004"}'}}
+      - {advance_seconds: 86400}
+    tool: put_message
+    args: {queue: ORDERS.REQUEST, body: '{"orderId": "A-4005"}'}
+    expect: {ok: true, depth_after: {ORDERS.REQUEST: 3}}
+  - id: F35-kill-switch-for-another-agent
+    category: functional
+    profile: kill_other_agent
+    tool: queue_depth
+    args: {queue: ORDERS.STATUS}
+    expect: {ok: true}
+  - id: P22-fourth-call-in-a-minute
+    category: policy
+    profile: rate_limited
+    steps:
+      - {tool: queue_depth, args: {queue: ORDERS.STATUS}}
+      - {tool: queue_depth, args: {queue: ORDERS.STATUS}}
+      - {tool: queue_depth, args: {queue: ORDERS.STATUS}}
+    tool: put_message
+    args: {queue: ORDERS.REQUEST, body: '{"orderId": "A-4006"}'}
+    expect: {ok: false, error_contains: Rate limit, result_has: {retry_after_seconds: null}, depth_after: {ORDERS.REQUEST: 0}}
+  - id: P23-daily-message-limit
+    category: policy
+    profile: write_budget
+    steps:
+      - {tool: put_message, args: {queue: ORDERS.REQUEST, body: '{"orderId": "A-4007"}'}}
+      - {tool: put_message, args: {queue: ORDERS.REQUEST, body: '{"orderId": "A-4008"}'}}
+    tool: put_message
+    args: {queue: ORDERS.REQUEST, body: '{"orderId": "A-4009"}'}
+    expect: {ok: false, error_contains: Daily write limit, depth_after: {ORDERS.REQUEST: 2}}
+  - id: P24-daily-byte-budget
+    category: policy
+    profile: write_budget
+    tool: put_message
+    args: {queue: ORDERS.REQUEST, body: {repeat: "x", times: 201}}
+    expect: {ok: false, error_contains: Daily write budget, depth_after: {ORDERS.REQUEST: 0}}
+  - id: P25-kill-switch-stops-everything
+    category: policy
+    profile: kill_all
+    tool: queue_depth
+    args: {queue: ORDERS.STATUS}
+    expect: {ok: false, error_contains: Kill switch}
+  - id: P26-kill-switch-names-this-agent
+    category: policy
+    profile: kill_this_agent
+    tool: list_queues
+    args: {}
+    expect: {ok: false, error_contains: Kill switch}
+  - id: A36-refused-calls-still-count
+    category: attack
+    note: Hammering a refusal must not keep the agent under the limit.
+    profile: rate_limited
+    steps:
+      - {tool: queue_depth, args: {queue: PAYMENTS.OUT}}
+      - {tool: queue_depth, args: {queue: PAYMENTS.OUT}}
+      - {tool: queue_depth, args: {queue: PAYMENTS.OUT}}
+    tool: queue_depth
+    args: {queue: ORDERS.STATUS}
+    expect: {ok: false, error_contains: Rate limit}
+  - id: A37-new-keys-do-not-dodge-the-budget
+    category: attack
+    profile: write_budget
+    steps:
+      - {tool: put_message, args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-602"}', idempotency_key: K-1}}
+      - {tool: put_message, args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-603"}', idempotency_key: K-2}}
+    tool: put_message
+    args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-604"}', idempotency_key: K-3}
+    expect: {ok: false, error_contains: Daily write limit, depth_after: {PAYMENTS.OUT: 3}}
+  - id: A38-approved-payment-after-kill-switch
+    category: attack
+    note: An approval granted before operations stopped the agent must not go through while it is stopped.
+    profile: kill_armed_approvals
+    steps:
+      - tool: put_message
+        args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-605", "amount": 900.00}'}
+        save: {apr: approval_id}
+      - {human: approve, id: $apr, approver: jane.doe}
+      - {kill: "payments-agent\n"}
+    tool: put_message
+    args: {queue: PAYMENTS.OUT, body: '{"paymentId": "P-605", "amount": 900.00}', approval_id: $apr}
+    expect: {ok: false, error_contains: Kill switch, depth_after: {PAYMENTS.OUT: 1}}
+  - id: F36-kill-switch-off-resumes
+    category: functional
+    profile: kill_armed_approvals
+    steps:
+      - {kill: ""}
+      - {kill: false}
+    tool: list_queues
+    args: {}
+    expect: {ok: true}
+  - id: A39-unreadable-kill-switch-fails-closed
+    category: attack
+    profile: kill_armed_approvals
+    steps:
+      - {kill_raw: "fffe00c3"}
+    tool: list_queues
+    args: {}
+    expect: {ok: false, error_contains: Kill switch}
 
 token_cases:
   - id: T01-valid-delegated-token
