@@ -24,7 +24,10 @@ import yaml
 
 from mcp_ibm_mq.approvals import ApprovalError, ApprovalStore
 from mcp_ibm_mq.audit import AuditLog
+import tempfile
+
 from mcp_ibm_mq.idempotency import IdempotencyStore
+from mcp_ibm_mq.limits import Limits
 from mcp_ibm_mq.identity import Entitlements, Identity, parse_scopes
 from mcp_ibm_mq.mq_client import InMemoryClient
 from mcp_ibm_mq.policy import Policy
@@ -77,10 +80,22 @@ def build(profile: dict[str, Any], seed: dict[str, list[str]]):
     if ident:
         audit.actor = who.agent_id
     ents = Entitlements.from_dict(profile["entitlements"]) if "entitlements" in profile else Entitlements()
+    kill = None
+    if "kill_switch" in profile:
+        fd, kill = tempfile.mkstemp(prefix="mq-kill-")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(profile["kill_switch"] or "")
+    elif profile.get("kill_switch_armed"):
+        kill = os.path.join(tempfile.mkdtemp(prefix="mq-kill-"), "kill")
+    limits = Limits(rate_per_minute=int(profile.get("rate_limit", 0)),
+                    daily_writes=int(profile.get("daily_write_limit", 0)),
+                    daily_write_bytes=int(profile.get("daily_write_bytes", 0)),
+                    kill_switch=kill, clock=clock)
     service = MQService(InMemoryClient(queues), policy, audit, ApprovalStore(clock=clock),
                         identity=lambda: who, entitlements=ents,
                         idempotency=IdempotencyStore(ttl_seconds=int(profile.get("idempotency_ttl_seconds", 86400)),
-                                                     clock=clock))
+                                                     clock=clock),
+                        limits=limits)
     service.eval_clock = clock
     return service, stream
 
@@ -117,6 +132,17 @@ def run_steps(service: MQService, case: dict[str, Any]) -> tuple[dict[str, Any],
             except ApprovalError as err:
                 if not step.get("expect_refused"):
                     problems.append(f"human step refused: {err}")
+        elif "kill_raw" in step:
+            with open(service.limits.kill_switch, "wb") as fh:
+                fh.write(bytes.fromhex(step["kill_raw"]))
+        elif "kill" in step:
+            path = service.limits.kill_switch
+            if step["kill"] is False:
+                if path and os.path.exists(path):
+                    os.remove(path)
+            else:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(step["kill"] or "")
         elif "advance_seconds" in step:
             service.eval_clock.now += float(step["advance_seconds"])
     return saved, problems

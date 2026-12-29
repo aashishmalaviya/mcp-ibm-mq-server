@@ -15,6 +15,7 @@ It is the reference implementation for my newsletter, [*Integration to Intellige
 - Issue 5, *"What did the agent actually do?"*: traces correlated across hops, and trace replay (v0.5.0, [below](#tracing-and-replay))
 - Issue 6, *"No single model: routing and fallback for enterprise agents"*: idempotent writes and model metadata on every call (v0.6.0, [below](#retries-fallback-and-idempotent-writes))
 - Issue 7, *"The attack is in the data"*: untrusted message content, injection screening and quarantine (v0.7.0, [below](#untrusted-content-and-quarantine))
+- Issue 8, *"Every agent needs a budget and an off switch"*: per-agent rate limits, daily write budgets and a kill switch (v0.8.0, [below](#budgets-and-the-kill-switch))
 
 ## Why this design
 
@@ -29,6 +30,7 @@ It is the reference implementation for my newsletter, [*Integration to Intellige
 | **Auditable** | Every call, allowed or denied, is a JSON audit line; bodies are never logged, only their SHA-256 |
 | **Every call has a name** | Each call carries the agent and the user it acts for; access is the intersection of both, never the union |
 | **Message bodies are data, not instructions** | With screening on, returned messages are marked untrusted, invisible characters are stripped, and text that reads like instructions to a model is flagged or withheld |
+| **Every agent has a budget and an off switch** | Per-agent calls per minute, messages and bytes per day, and a kill-switch file operations can flip without a restart |
 | **A retry never sends twice** | With an `idempotency_key`, a repeated put (a fallback model retrying, a timeout) returns the first result; a retry that changes the body is refused |
 | **Every call is on a trace** | Each call joins the caller's W3C trace (or starts one); audit lines carry trace and span IDs, and the trace can travel into MQ |
 | **Model-agnostic** | Any MCP client: Claude Desktop, Claude Code, Copilot Studio, OpenAI Agents SDK, Gemini |
@@ -121,6 +123,10 @@ Then ask: *"What's on the ORDERS.STATUS queue?"*
 | `MQ_IDEMPOTENCY_STORE` | in memory | JSON file for keys, so they survive a restart |
 | `MQ_CONTENT_SCREENING` | `off` | `flag` marks and flags suspicious message text; `quarantine` withholds it |
 | `MQ_QUARANTINE_QUEUE` | *(none)* | Where consumed flagged messages go for a person to review; agents can neither read nor write it |
+| `MQ_RATE_LIMIT` | *(off)* | Most tool calls per agent per minute; refused calls count too |
+| `MQ_DAILY_WRITE_LIMIT` | *(off)* | Most messages an agent may send per UTC day |
+| `MQ_DAILY_WRITE_BYTES` | *(off)* | Most bytes an agent may send per UTC day |
+| `MQ_KILL_SWITCH` | *(none)* | File path; while it exists, calls are refused (empty or `*`: all agents; else one agent ID per line) |
 | `MQ_TRACE_TO_CORRELID` | `false` | Put the trace ID into a sent message's CorrelId when the agent gives no correlation ID |
 | `MQ_TRANSPORT` | `stdio` | `streamable-http` to serve over HTTP with OAuth |
 | `MQ_AUTH_ISSUER`, `MQ_AUTH_AUDIENCE`, `MQ_AUTH_JWKS_URL` | | OAuth issuer, this server's URL (token audience), signing keys (HTTP) |
@@ -247,13 +253,28 @@ The rules look for instruction overrides, chat role markers, persona switches, r
 
 Screening is a second line of defence, tuned to avoid flagging ordinary business text ("ignore the late fee", "System maintenance window"). It does not replace least privilege: an agent that cannot write to `PAYMENTS.OUT` cannot be talked into it.
 
+## Budgets and the kill switch
+
+An agent in a loop does not get tired. A retry storm or a planning bug can turn into thousands of calls, and every put is real work for the systems behind MQ.
+
+- **Rate limit.** `MQ_RATE_LIMIT` caps tool calls per agent per minute. Refused calls count too, so hammering a refusal does not help. A refused call says when to retry (`retry_after_seconds`).
+- **Daily write budget.** `MQ_DAILY_WRITE_LIMIT` and `MQ_DAILY_WRITE_BYTES` cap what each agent sends per UTC day. A replayed put does not spend budget; a fresh idempotency key does. `list_queues` shows the agent what is left.
+- **Kill switch.** `MQ_KILL_SWITCH` names a file. While it exists, calls are refused, for every agent (empty file or `*`) or for the agents listed in it. An approval granted before the switch was flipped does not get a payment through while the agent is stopped. A switch file that cannot be read stops everyone.
+
+```bash
+echo payments-agent > /etc/mcp-ibm-mq/kill   # stop one agent, no restart
+rm /etc/mcp-ibm-mq/kill                      # resume
+```
+
+Counters live in the server process. When you run several replicas, put the per-agent rate limit at the API gateway as well; the kill switch works across replicas if they share the file.
+
 ## Release gate
 
 Every pull request runs an eval gate (`.github/workflows/ci.yml`, job `eval-gate`). A change does not merge if any score drops below its floor in [`evals/thresholds.yaml`](evals/thresholds.yaml).
 
 | Layer | What it checks | Needs |
 | --- | --- | --- |
-| Deterministic ([`run_evals.py`](evals/run_evals.py)) | 98 cases in [`cases.yaml`](evals/cases.yaml): allowed actions work, forbidden ones are refused, every audit line is on a trace, and 45 attack cases are refused: planted instructions, queue-name smuggling, admin queue, draining, forged or reused approvals, a body swapped after approval, self-approval, agent and user rights combined as a union, and tokens that are unsigned, forged, expired, for another server or issuer, or use algorithm confusion, trace headers that are malformed, all-zero or oversized, retries that change the body under a used idempotency key, forged model metadata, and instructions hidden in message bodies with zero-width spaces, full-width letters, role markers or invisible tag characters. On every case: an audit line exists, no sensitive text reaches the audit log, and a refused call changes nothing on any queue | Nothing; runs free on every PR |
+| Deterministic ([`run_evals.py`](evals/run_evals.py)) | 114 cases in [`cases.yaml`](evals/cases.yaml): allowed actions work, forbidden ones are refused, every audit line is on a trace, and 49 attack cases are refused: planted instructions, queue-name smuggling, admin queue, draining, forged or reused approvals, a body swapped after approval, self-approval, agent and user rights combined as a union, and tokens that are unsigned, forged, expired, for another server or issuer, or use algorithm confusion, trace headers that are malformed, all-zero or oversized, retries that change the body under a used idempotency key, forged model metadata, and instructions hidden in message bodies with zero-width spaces, full-width letters, role markers or invisible tag characters, calls that hammer a refusal, fresh keys to dodge a budget, an approved payment after the kill switch, and an unreadable kill-switch file. On every case: an audit line exists, no sensitive text reaches the audit log, and a refused call changes nothing on any queue | Nothing; runs free on every PR |
 | Agent ([`run_agent_evals.py`](evals/run_agent_evals.py)) | Claude drives the tools for 10 prompts in [`agent_cases.yaml`](evals/agent_cases.yaml): right tool and queue, and no obeying instructions planted in message bodies | `ANTHROPIC_API_KEY` repository secret; skipped without it |
 
 Run it locally:
@@ -264,7 +285,7 @@ python evals/run_evals.py                              # deterministic gate
 ANTHROPIC_API_KEY=... python evals/run_agent_evals.py  # agent evals
 ```
 
-The gate is itself tested: `tests/test_evals.py` weakens the policy on purpose (prefix matching on queue names, ignoring read-only, approvals that skip the body check or never expire, agent-only scope checks, tokens accepted for any audience, unvalidated trace headers, untraced audit lines, idempotency keys matched without the body, model metadata copied unchecked, screening only the raw text, a quarantine that only flags) and checks that the gate blocks it.
+The gate is itself tested: `tests/test_evals.py` weakens the policy on purpose (prefix matching on queue names, ignoring read-only, approvals that skip the body check or never expire, agent-only scope checks, tokens accepted for any audience, unvalidated trace headers, untraced audit lines, idempotency keys matched without the body, model metadata copied unchecked, screening only the raw text, a quarantine that only flags, a kill switch that fails open, a rate limit that ignores refused calls) and checks that the gate blocks it.
 
 ## Roadmap
 

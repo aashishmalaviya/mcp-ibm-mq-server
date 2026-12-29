@@ -16,6 +16,7 @@ from .approvals import ApprovalError, ApprovalStore
 from .audit import AuditLog
 from .idempotency import IdempotencyError, IdempotencyStore
 from .identity import TOOL_SCOPES, Entitlements, Identity
+from .limits import LimitError, Limits
 from .mq_client import Message, MQClient
 from .policy import Policy, PolicyError
 from .tracing import Span, incoming_caller, incoming_traceparent, start_span
@@ -74,6 +75,7 @@ class MQService:
         identity: Callable[[], Identity] | None = None,
         entitlements: Entitlements | None = None,
         idempotency: IdempotencyStore | None = None,
+        limits: Limits | None = None,
     ):
         self.client = client
         self.policy = policy
@@ -83,6 +85,7 @@ class MQService:
         self.identity = identity or (lambda: Identity(agent_id=self.audit.actor))
         self.entitlements = entitlements or Entitlements()
         self.idempotency = idempotency or IdempotencyStore()
+        self.limits = limits or Limits()
 
     # -- helpers -----------------------------------------------------------
 
@@ -104,6 +107,13 @@ class MQService:
     def _begin(self, tool: str, queue: str | None = None) -> tuple[Identity, Policy]:
         _span.set(start_span(incoming_traceparent.get()))
         who = self.identity()
+        try:
+            self.limits.admit(who.agent_id)
+        except LimitError as err:
+            response = self._deny(who, tool, queue, err)
+            if err.retry_after_seconds is not None:
+                response["retry_after_seconds"] = err.retry_after_seconds
+            raise _Denied(response) from None
         try:
             return who, self.entitlements.effective(who, self.policy, tool)
         except PolicyError as err:
@@ -128,6 +138,7 @@ class MQService:
             "read_only": policy.read_only,
             "agent": who.agent_id,
             "on_behalf_of": who.user_id,
+            "usage": self.limits.usage(who.agent_id),
         }
 
     def queue_depth(self, queue: str) -> dict[str, Any]:
@@ -188,6 +199,10 @@ class MQService:
                 return {"ok": True, "queue": queue, "msg_id": earlier["msg_id"], "bytes": len(data),
                         "replayed": True, "trace_id": self.current_trace_id(),
                         "message": "Already sent under this idempotency_key; nothing new was sent."}
+        try:
+            self.limits.check_write(who.agent_id, len(data))
+        except LimitError as err:
+            return self._deny(who, "put_message", queue, err)
         approval = None
         if policy.needs_approval(queue):
             if not approval_id:
@@ -221,6 +236,7 @@ class MQService:
         trace_id = self.current_trace_id()
         to_correl = policy.trace_to_correlid and not correl_id
         msg_id = self.client.put(queue, data, correl_id, trace_id if to_correl else None)
+        self.limits.count_write(who.agent_id, len(data))
         extra = {"approval_id": approval["id"], "approved_by": approval["decided_by"]} if approval else {}
         if idempotency_key is not None:
             self.idempotency.remember(agent=who.agent_id, queue=queue, key=idempotency_key,

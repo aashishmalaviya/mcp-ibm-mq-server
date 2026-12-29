@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.8.0: budgets, rate limits and a kill switch
+
+Companion to *Integration to Intelligence* issue 8, "Every agent needs a budget and an off switch".
+
+- `MQ_RATE_LIMIT`: tool calls per agent per minute, sliding window; refused calls count; refusals carry `retry_after_seconds`
+- `MQ_DAILY_WRITE_LIMIT` and `MQ_DAILY_WRITE_BYTES`: messages and bytes per agent per UTC day; replays are free, new keys are not; `list_queues` reports usage
+- `MQ_KILL_SWITCH`: a file that stops all agents or the ones listed, checked on every call, no restart needed; an unreadable file stops everyone
+- 16 new eval cases (114 in total), including an approved payment after the kill switch and fresh idempotency keys used to dodge the budget; gate tests for a kill switch that fails open and a rate limit that ignores refused calls
+- All limits are off by default: behaviour unchanged from v0.7.0
+
 ## v0.7.0: untrusted content, injection screening and quarantine
 
 Companion to *Integration to Intelligence* issue 7, "The attack is in the data".
